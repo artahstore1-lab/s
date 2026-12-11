@@ -1,5 +1,3 @@
-import crypto from 'node:crypto';
-import nodemailer from 'nodemailer';
 import type { SupabaseClient } from '@supabase/supabase-js';
 import type {
   EmailLogStatus,
@@ -17,6 +15,34 @@ import {
   ORDER_PAYMENT_STATUS_LABELS,
   PAYMENT_METHOD_LABELS,
 } from '../src/types/ertah';
+import { readRuntimeEnv, verifySvixHmacSha256, type RuntimeEnv } from './runtimeEnv';
+
+export interface SmtpAdapter {
+  verify(cfg: {
+    smtpHost: string;
+    smtpPort: number;
+    smtpSecure: boolean;
+    smtpUser: string;
+    smtpPass: string;
+  }): Promise<void>;
+  send(
+    cfg: {
+      smtpHost: string;
+      smtpPort: number;
+      smtpSecure: boolean;
+      smtpUser: string;
+      smtpPass: string;
+    },
+    message: {
+      from: string;
+      to: string;
+      replyTo?: string;
+      subject: string;
+      text: string;
+      html: string;
+    }
+  ): Promise<{ messageId?: string }>;
+}
 
 export const NEW_ORDER_EMAIL_SUBJECT = 'طلب باقة جديد – متجر ارتاح ERTAH';
 export const TEST_EMAIL_SUBJECT = 'اختبار البريد الإلكتروني – متجر ارتاح';
@@ -170,21 +196,23 @@ export function toPublicEmailSettingsView(cfg: ResolvedEmailConfig): EmailSettin
 }
 
 export async function resolveEmailConfig(
-  admin: SupabaseClient | null
+  admin: SupabaseClient | null,
+  env?: RuntimeEnv
 ): Promise<ResolvedEmailConfig> {
+  const runtime = env ?? readRuntimeEnv();
   const envProvider =
-    (process.env.EMAIL_PROVIDER || '').toLowerCase() === 'smtp' ? 'smtp' : 'resend';
-  const envResendKey = process.env.RESEND_API_KEY || '';
-  const envWebhookSecret = process.env.RESEND_WEBHOOK_SECRET || '';
-  const envFromEmail = process.env.RESEND_FROM_EMAIL || process.env.EMAIL_FROM || '';
-  const envFromName = process.env.RESEND_FROM_NAME || DEFAULT_FROM_NAME;
+    (runtime.EMAIL_PROVIDER || '').toLowerCase() === 'smtp' ? 'smtp' : 'resend';
+  const envResendKey = runtime.RESEND_API_KEY || '';
+  const envWebhookSecret = runtime.RESEND_WEBHOOK_SECRET || '';
+  const envFromEmail = runtime.RESEND_FROM_EMAIL || runtime.EMAIL_FROM || '';
+  const envFromName = runtime.RESEND_FROM_NAME || DEFAULT_FROM_NAME;
   const envRecipient =
-    process.env.ADMIN_NOTIFICATION_EMAIL || process.env.ADMIN_ORDER_EMAIL || '';
-  const envSmtpHost = process.env.SMTP_HOST || '';
-  const envSmtpPort = Number(process.env.SMTP_PORT) || 587;
-  const envSmtpSecure = process.env.SMTP_SECURE === 'true';
-  const envSmtpUser = process.env.SMTP_USER || '';
-  const envSmtpPass = process.env.SMTP_PASS || '';
+    runtime.ADMIN_NOTIFICATION_EMAIL || runtime.ADMIN_ORDER_EMAIL || '';
+  const envSmtpHost = runtime.SMTP_HOST || '';
+  const envSmtpPort = Number(runtime.SMTP_PORT) || 587;
+  const envSmtpSecure = runtime.SMTP_SECURE === 'true';
+  const envSmtpUser = runtime.SMTP_USER || '';
+  const envSmtpPass = runtime.SMTP_PASS || '';
 
   let dbRow: Record<string, unknown> | null = null;
   if (admin) {
@@ -892,7 +920,8 @@ export async function verifySendingDomainWithResend(
 
 export async function testEmailConnection(
   cfg: ResolvedEmailConfig,
-  admin: SupabaseClient | null = null
+  admin: SupabaseClient | null = null,
+  smtpAdapter?: SmtpAdapter
 ): Promise<{ ok: boolean; details: string }> {
   const nowIso = new Date().toISOString();
   if (!cfg.recipientEmail || !cfg.recipientEmail.includes('@')) {
@@ -971,13 +1000,20 @@ export async function testEmailConnection(
       details: 'إعدادات SMTP غير مكتملة (المضيف واسم المستخدم وكلمة المرور مطلوبة).',
     };
   }
-  const transporter = nodemailer.createTransport({
-    host: cfg.smtpHost,
-    port: cfg.smtpPort,
-    secure: cfg.smtpSecure,
-    auth: { user: cfg.smtpUser, pass: cfg.smtpPass },
+  if (!smtpAdapter) {
+    return {
+      ok: false,
+      details:
+        'إرسال SMTP المباشر غير مدعوم على بيئة Cloudflare Workers؛ يرجى استخدام Resend API.',
+    };
+  }
+  await smtpAdapter.verify({
+    smtpHost: cfg.smtpHost,
+    smtpPort: cfg.smtpPort,
+    smtpSecure: cfg.smtpSecure,
+    smtpUser: cfg.smtpUser,
+    smtpPass: cfg.smtpPass,
   });
-  await transporter.verify();
   await updateEmailSettingsRuntimeStatus(admin, {
     connectionStatus: 'connected',
     lastTestedAt: nowIso,
@@ -997,12 +1033,15 @@ export async function sendEmailMessage(
     claimedLogId?: string;
     adminUrl?: string;
     edgeFunctionName?: 'send-new-order-email' | 'send-test-email' | 'retry-failed-email';
-  }
+  },
+  env?: RuntimeEnv,
+  smtpAdapter?: SmtpAdapter
 ): Promise<{ messageId?: string; via?: string; skippedDuplicate?: boolean }> {
+  const runtime = env ?? readRuntimeEnv();
   const fromHeader = formatFromHeader(cfg.senderEmail, cfg.fromName);
-  const useEdge = process.env.SUPABASE_EDGE_EMAIL_ENABLED === 'true';
-  const sbUrl = process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || '';
-  const sbServiceKey = process.env.SUPABASE_SERVICE_ROLE_KEY || '';
+  const useEdge = runtime.SUPABASE_EDGE_EMAIL_ENABLED === 'true';
+  const sbUrl = runtime.SUPABASE_URL || runtime.VITE_SUPABASE_URL || '';
+  const sbServiceKey = runtime.SUPABASE_SERVICE_ROLE_KEY || '';
 
   if (useEdge && sbUrl && sbServiceKey && payload.edgeFunctionName) {
     const fnResp = await fetch(
@@ -1086,67 +1125,41 @@ export async function sendEmailMessage(
   if (!cfg.smtpHost || !cfg.smtpUser || !cfg.smtpPass) {
     throw new Error('بيانات خادم SMTP غير مكتملة.');
   }
+  if (!smtpAdapter) {
+    throw new Error(
+      'إرسال SMTP المباشر غير مدعوم على بيئة Cloudflare Workers؛ يرجى استخدام Resend API.'
+    );
+  }
 
-  const transporter = nodemailer.createTransport({
-    host: cfg.smtpHost,
-    port: cfg.smtpPort,
-    secure: cfg.smtpSecure,
-    auth: { user: cfg.smtpUser, pass: cfg.smtpPass },
-  });
-
-  const info = await transporter.sendMail({
-    from: fromHeader || cfg.smtpUser,
-    to: payload.to,
-    replyTo: cfg.replyTo || undefined,
-    subject: payload.subject,
-    text: payload.text,
-    html: payload.html,
-  });
+  const info = await smtpAdapter.send(
+    {
+      smtpHost: cfg.smtpHost,
+      smtpPort: cfg.smtpPort,
+      smtpSecure: cfg.smtpSecure,
+      smtpUser: cfg.smtpUser,
+      smtpPass: cfg.smtpPass,
+    },
+    {
+      from: fromHeader || cfg.smtpUser,
+      to: payload.to,
+      replyTo: cfg.replyTo || undefined,
+      subject: payload.subject,
+      text: payload.text,
+      html: payload.html,
+    }
+  );
 
   return { messageId: info.messageId, via: 'smtp' };
 }
 
-export function verifyResendWebhookSignature(params: {
+export async function verifyResendWebhookSignature(params: {
   rawBody: string;
   svixId: string;
   svixTimestamp: string;
   svixSignature: string;
   secret: string;
-}): boolean {
-  const { rawBody, svixId, svixTimestamp, svixSignature, secret } = params;
-  if (!secret || !svixId || !svixTimestamp || !svixSignature) return false;
-
-  const tsNum = Number(svixTimestamp);
-  if (!Number.isFinite(tsNum)) return false;
-  const nowSec = Math.floor(Date.now() / 1000);
-  if (Math.abs(nowSec - tsNum) > 300) {
-    return false;
-  }
-
-  const secretKey = secret.startsWith('whsec_')
-    ? Buffer.from(secret.slice(6), 'base64')
-    : Buffer.from(secret, 'utf8');
-
-  const signedContent = `${svixId}.${svixTimestamp}.${rawBody}`;
-  const expectedSig = crypto
-    .createHmac('sha256', secretKey)
-    .update(signedContent)
-    .digest('base64');
-
-  const expectedBuf = Buffer.from(expectedSig, 'utf8');
-  const candidates = svixSignature.split(' ').map((part) => {
-    const [, sig] = part.split(',');
-    return (sig || '').trim();
-  });
-
-  for (const candidate of candidates) {
-    if (!candidate) continue;
-    const candBuf = Buffer.from(candidate, 'utf8');
-    if (candBuf.length === expectedBuf.length && crypto.timingSafeEqual(candBuf, expectedBuf)) {
-      return true;
-    }
-  }
-  return false;
+}): Promise<boolean> {
+  return verifySvixHmacSha256(params);
 }
 
 export function mapWebhookEventToLogUpdate(eventType: string, payloadData: Record<string, unknown>): {

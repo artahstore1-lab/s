@@ -1,0 +1,22 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "ertah-store",
+  "main": "worker.ts",
+  "compatibility_date": "2025-05-05",
+  "compatibility_flags": ["nodejs_compat"],
+  "assets": {
+    "directory": "./dist",
+    "binding": "ASSETS",
+    "not_found_handling": "single-page-application",
+    "run_worker_first": ["/api/*"]
+  },
+  "observability": {
+    "enabled": true
+  },
+  "vars": {
+    "EMAIL_PROVIDER": "resend",
+    "RESEND_FROM_NAME": "متجر ارتاح ERTAH",
+    "ADMIN_NOTIFICATION_EMAIL": "artah.store1@gmail.com",
+    "SUPABASE_EDGE_EMAIL_ENABLED": "false"
+  }
+}
