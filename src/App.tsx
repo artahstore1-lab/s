@@ -1,0 +1,135 @@
+import React, { useEffect } from 'react';
+import { BrowserRouter, Navigate, Route, Routes, useLocation } from 'react-router-dom';
+import { ErrorBoundary } from './components/ErrorBoundary';
+import { Layout } from './components/Layout';
+import { AppProvider } from './context/AppContext';
+import { AboutPage } from './pages/AboutPage';
+import { AccountPage, BookingDetailsPage, MyBookingsPage } from './pages/AccountPages';
+import { ForgotPasswordPage, LoginPage, RegisterPage } from './pages/AuthPages';
+import { CartPage } from './pages/CartPage';
+import { CheckoutPage } from './pages/CheckoutPage';
+import { EventsHospitalityPage } from './pages/EventsHospitalityPage';
+import { HomePage } from './pages/HomePage';
+import { ContactPage, FaqPage, PolicyPage } from './pages/InfoPages';
+import { PackageDetailsPage } from './pages/PackageDetailsPage';
+import { OrderPage } from './pages/OrderPage';
+import { PackagesPage } from './pages/PackagesPage';
+import { BookingSuccessPage, PaymentSelectPage, TransferUploadPage } from './pages/PaymentPages';
+import { ServiceDetailsPage } from './pages/ServiceDetailsPage';
+import { ServicesPage } from './pages/ServicesPage';
+import { AdminBookingsPage } from './pages/admin/AdminBookingsPage';
+import { AdminCalendarPage } from './pages/admin/AdminCalendarPage';
+import { AdminPackagesPage, AdminServicesPage } from './pages/admin/AdminCatalogPages';
+import { AdminCustomersPage } from './pages/admin/AdminCustomersPage';
+import { AdminDashboardPage } from './pages/admin/AdminDashboardPage';
+import { AdminEmailSettingsPage } from './pages/admin/AdminEmailSettingsPage';
+import { AdminLayout } from './pages/admin/AdminLayout';
+import { AdminNewOrdersPage } from './pages/admin/AdminNewOrdersPage';
+import { AdminPaymentsPage } from './pages/admin/AdminPaymentsPage';
+import { AdminSettingsPage } from './pages/admin/AdminSettingsPage';
+
+const RouteSeoAndScroll: React.FC = () => {
+  const { pathname } = useLocation();
+
+  useEffect(() => {
+    window.scrollTo(0, 0);
+
+    const titles: Record<string, string> = {
+      '/': 'ارتاح | ERTAH — خدمات منع التصوير وحماية الخصوصية وتنظيم المناسبات في مكة وجدة',
+      '/about': 'من نحن | ارتاح لتنظيم المناسبات وخدمات خصوصية الأعراس',
+      '/packages': 'باقات ارتاح | الباقة الأساسية والذهبية والملكية VIP في مكة وجدة',
+      '/services': 'خدماتنا | مفتشات حفلات وجرابات منع التصوير وتنظيم المناسبات',
+      '/events-hospitality': 'تنظيم المناسبات والوصيفات | ارتاح مكة المكرمة وجدة',
+      '/order': 'طلب باقة أو خدمة | ارتاح ERTAH',
+      '/cart': 'سلة الطلبات | ارتاح ERTAH',
+      '/checkout': 'إتمام الحجز الإلكتروني | ارتاح ERTAH',
+      '/checkout/payment': 'طرق الدفع المعتمدة | ارتاح ERTAH',
+      '/login': 'تسجيل الدخول | ارتاح ERTAH',
+      '/register': 'إنشاء حساب عميل | ارتاح ERTAH',
+      '/forgot-password': 'استعادة كلمة المرور | ارتاح ERTAH',
+      '/account': 'حساب العميل | ارتاح ERTAH',
+      '/account/bookings': 'حجوزاتي | ارتاح ERTAH',
+      '/contact': 'تواصل معنا | ارتاح ERTAH',
+      '/faq': 'الأسئلة الشائعة | ارتاح ERTAH',
+      '/privacy-policy': 'سياسة الخصوصية | ارتاح ERTAH',
+      '/terms': 'الشروط والأحكام | ارتاح ERTAH',
+      '/cancellation-policy': 'سياسة الإلغاء والاسترداد | ارتاح ERTAH',
+    };
+
+    if (pathname.startsWith('/admin')) {
+      document.title = 'لوحة تحكم الإدارة | ارتاح ERTAH';
+    } else if (titles[pathname]) {
+      document.title = titles[pathname];
+    } else {
+      document.title = 'ارتاح | ERTAH — خدمات الخصوصية وتنظيم المناسبات';
+    }
+  }, [pathname]);
+
+  return null;
+};
+
+export default function App() {
+  return (
+    <ErrorBoundary>
+      <AppProvider>
+        <BrowserRouter>
+          <RouteSeoAndScroll />
+          <Routes>
+            {/* Admin Routes (Protected & Independent Layout) */}
+            <Route path="/admin" element={<AdminLayout />}>
+              <Route index element={<AdminDashboardPage />} />
+              <Route path="orders" element={<AdminNewOrdersPage />} />
+              <Route path="bookings" element={<AdminBookingsPage />} />
+              <Route path="packages" element={<AdminPackagesPage />} />
+              <Route path="services" element={<AdminServicesPage />} />
+              <Route path="payments" element={<AdminPaymentsPage />} />
+              <Route path="customers" element={<AdminCustomersPage />} />
+              <Route path="calendar" element={<AdminCalendarPage />} />
+              <Route path="email-settings" element={<AdminEmailSettingsPage />} />
+              <Route path="settings" element={<AdminSettingsPage />} />
+            </Route>
+
+            {/* Storefront & Customer Routes */}
+            <Route
+              path="*"
+              element={
+                <Layout>
+                  <Routes>
+                    <Route path="/" element={<HomePage />} />
+                    <Route path="/about" element={<AboutPage />} />
+                    <Route path="/packages" element={<PackagesPage />} />
+                    <Route path="/packages/:id" element={<PackageDetailsPage />} />
+                    <Route path="/services" element={<ServicesPage />} />
+                    <Route path="/services/:id" element={<ServiceDetailsPage />} />
+                    <Route path="/events-hospitality" element={<EventsHospitalityPage />} />
+                    <Route path="/order" element={<OrderPage />} />
+                    <Route path="/cart" element={<CartPage />} />
+                    <Route path="/checkout" element={<CheckoutPage />} />
+                    <Route path="/checkout/payment" element={<PaymentSelectPage />} />
+                    <Route path="/checkout/transfer/:bookingId" element={<TransferUploadPage />} />
+                    <Route path="/checkout/success/:bookingId" element={<BookingSuccessPage />} />
+                    <Route path="/login" element={<LoginPage />} />
+                    <Route path="/register" element={<RegisterPage />} />
+                    <Route path="/forgot-password" element={<ForgotPasswordPage />} />
+                    <Route path="/account" element={<AccountPage />} />
+                    <Route path="/account/bookings" element={<MyBookingsPage />} />
+                    <Route path="/account/bookings/:id" element={<BookingDetailsPage />} />
+                    <Route path="/contact" element={<ContactPage />} />
+                    <Route path="/faq" element={<FaqPage />} />
+                    <Route path="/privacy-policy" element={<PolicyPage type="privacy" />} />
+                    <Route path="/terms" element={<PolicyPage type="terms" />} />
+                    <Route
+                      path="/cancellation-policy"
+                      element={<PolicyPage type="cancellation" />}
+                    />
+                    <Route path="*" element={<Navigate to="/" replace />} />
+                  </Routes>
+                </Layout>
+              }
+            />
+          </Routes>
+        </BrowserRouter>
+      </AppProvider>
+    </ErrorBoundary>
+  );
+}

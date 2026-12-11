@@ -1,0 +1,6 @@
+{
+  "name": "ارتاح | ERTAH — خدمات الخصوصية وتنظيم المناسبات",
+  "description": "متجر ارتاح (ERTAH) لخدمات منع التصوير وحماية الخصوصية وتنظيم المناسبات والأعراس والضيافة في مكة المكرمة وجدة.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
