@@ -3,7 +3,7 @@ import express, { type Request, type Response } from 'express';
 import path from 'path';
 import { createApiApp } from './server/apiApp';
 import { nodeSmtpAdapter } from './server/nodeSmtp';
-import { pageSecurityHeaders } from './server/security';
+import { MAX_API_BODY_BYTES, pageSecurityHeaders } from './server/security';
 
 const PORT = Number(process.env.PORT) || 3000;
 
@@ -12,8 +12,14 @@ async function readNodeRequestBody(req: Request): Promise<Uint8Array | undefined
     return undefined;
   }
   const chunks: Buffer[] = [];
+  let total = 0;
   for await (const chunk of req) {
-    chunks.push(typeof chunk === 'string' ? Buffer.from(chunk) : chunk);
+    const buffer = typeof chunk === 'string' ? Buffer.from(chunk) : chunk;
+    total += buffer.byteLength;
+    if (total > MAX_API_BODY_BYTES) {
+      throw new Error('request body too large');
+    }
+    chunks.push(buffer);
   }
   if (chunks.length === 0) return undefined;
   return new Uint8Array(Buffer.concat(chunks));

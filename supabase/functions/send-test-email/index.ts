@@ -1,7 +1,7 @@
 // Supabase Edge Function: send-test-email
 // Sends a real Resend test email using RESEND_API_KEY strictly from Edge Function Secrets
 
-import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
+import { createClient } from 'https://esm.sh/@supabase/supabase-js@2.119.2';
 import { getCorsHeaders, guardEdgeRequest, safePublicError } from '../_shared/security.ts';
 
 const ROOT_ADMIN_EMAIL = 'artah.store1@gmail.com';
@@ -9,10 +9,11 @@ const TEST_SUBJECT = 'اختبار البريد الإلكتروني – متج�
 const TEST_BODY = 'مرحباً، هذه رسالة اختبار للتأكد من نجاح ربط Resend مع متجر ارتاح.';
 
 function formatFrom(email: string, name: string): string {
-  const cleanEmail = email.trim();
-  if (!cleanEmail) return '';
-  if (cleanEmail.includes('<') && cleanEmail.includes('>')) return cleanEmail;
-  const cleanName = name.replace(/[<>"]/g, '').trim() || 'متجر ارتاح ERTAH';
+  const raw = email.trim();
+  const match = raw.match(/<([^>]+)>/);
+  const cleanEmail = (match ? match[1] : raw).trim().toLowerCase();
+  if (!/^[^@\s<>]+@[^@\s<>]+\.[^@\s<>]+$/.test(cleanEmail)) return '';
+  const cleanName = name.replace(/[\r\n<>"]/g, '').trim().slice(0, 80) || 'متجر ارتاح ERTAH';
   return `${cleanName} <${cleanEmail}>`;
 }
 
@@ -102,9 +103,9 @@ Deno.serve(async (req: Request) => {
       );
     }
 
-    const body = await req.json().catch(() => ({}));
-    const recipientEmail = String(body?.recipientEmail || defaultRecipient).trim();
-    const fromHeader = formatFrom(String(body?.senderEmail || rawFromEmail), rawFromName);
+    await req.json().catch(() => ({}));
+    const recipientEmail = defaultRecipient.trim();
+    const fromHeader = formatFrom(rawFromEmail, rawFromName);
     if (!fromHeader) {
       return new Response(
         JSON.stringify({ ok: false, error: 'RESEND_FROM_EMAIL / sender_email is not configured.' }),
@@ -112,10 +113,7 @@ Deno.serve(async (req: Request) => {
       );
     }
 
-    const html =
-      typeof body?.html === 'string' && body.html
-        ? body.html
-        : `<div dir="rtl" style="font-family:Arial,sans-serif;padding:20px;background:#F7F2FC;color:#1E162B;"><div style="max-width:560px;margin:auto;background:#fff;padding:20px;border-radius:14px;border:1px solid #E5D7F4;"><h2 style="color:#5B3A8C;">${TEST_SUBJECT}</h2><p>${TEST_BODY}</p></div></div>`;
+    const html = `<div dir="rtl" style="font-family:Arial,sans-serif;padding:20px;background:#F7F2FC;color:#1E162B;"><div style="max-width:560px;margin:auto;background:#fff;padding:20px;border-radius:14px;border:1px solid #E5D7F4;"><h2 style="color:#5B3A8C;">${TEST_SUBJECT}</h2><p>${TEST_BODY}</p></div></div>`;
 
     const resp = await fetch('https://api.resend.com/emails', {
       method: 'POST',
@@ -130,6 +128,7 @@ Deno.serve(async (req: Request) => {
         html,
         text: `${TEST_SUBJECT}\n\n${TEST_BODY}`,
       }),
+      signal: AbortSignal.timeout(20000),
     });
 
     const data = await resp.json().catch(() => ({}));
@@ -138,7 +137,7 @@ Deno.serve(async (req: Request) => {
     if (!resp.ok) {
       const errMsg = 'تعذر إرسال البريد الإلكتروني.';
       await sb.from('email_notifications').insert({
-        id: `eml-${Date.now()}`,
+        id: `eml-${crypto.randomUUID()}`,
         order_id: '',
         order_number: 'TEST-EMAIL',
         notification_type: 'test_email',
@@ -160,7 +159,7 @@ Deno.serve(async (req: Request) => {
 
     const messageId = String(data?.id || '');
     await sb.from('email_notifications').insert({
-      id: `eml-${Date.now()}`,
+      id: `eml-${crypto.randomUUID()}`,
       order_id: '',
       order_number: 'TEST-EMAIL',
       notification_type: 'test_email',

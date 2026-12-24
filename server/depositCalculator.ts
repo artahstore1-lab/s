@@ -377,7 +377,7 @@ export function applyAdminLedgerAction(params: {
       affectedPaymentId = pendingDep.id;
     } else {
       const newPay: PaymentRecord = {
-        id: `pay-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        id: `pay-${crypto.randomUUID()}`,
         bookingId: targetType === 'booking' ? targetId : null,
         packageOrderId: targetType === 'package_order' ? targetId : null,
         userId: userId || null,
@@ -458,7 +458,7 @@ export function applyAdminLedgerAction(params: {
         const remKind: PaymentKind =
           totalAmount > 0 && recordAmount >= totalAmount ? 'remaining' : 'additional';
         const remPay: PaymentRecord = {
-          id: `pay-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          id: `pay-${crypto.randomUUID()}`,
           bookingId: targetType === 'booking' ? targetId : null,
           packageOrderId: targetType === 'package_order' ? targetId : null,
           userId: userId || null,
@@ -504,7 +504,7 @@ export function applyAdminLedgerAction(params: {
         affectedPaymentId = openFull.id;
       } else {
         const newPay: PaymentRecord = {
-          id: `pay-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          id: `pay-${crypto.randomUUID()}`,
           bookingId: targetType === 'booking' ? targetId : null,
           packageOrderId: targetType === 'package_order' ? targetId : null,
           userId: userId || null,
@@ -531,7 +531,7 @@ export function applyAdminLedgerAction(params: {
     paidDeposit.reviewNotes = notes.trim() || 'تم استرداد العربون';
     paidDeposit.verifiedBy = actorEmail;
     const refundEntry: PaymentRecord = {
-      id: `pay-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      id: `pay-${crypto.randomUUID()}`,
       bookingId: targetType === 'booking' ? targetId : null,
       packageOrderId: targetType === 'package_order' ? targetId : null,
       userId: userId || null,

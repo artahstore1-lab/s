@@ -24,6 +24,7 @@ import {
   buildWhatsappLink,
   compressImageToDataUrl,
   formatPrice,
+  getPackageBundlePricing,
   getTodayIsoDate,
   previewCheckoutDeposit,
   submitPackageOrder,
@@ -197,15 +198,26 @@ export const OrderPage: React.FC = () => {
     );
   }, [hasSelection, chosenPackage, chosenServiceLines]);
 
+  const chosenPackagePricing = useMemo(
+    () =>
+      chosenPackage
+        ? getPackageBundlePricing(chosenPackage, packageServices, services)
+        : null,
+    [chosenPackage, packageServices, services]
+  );
+  const chosenPackagePrice = chosenPackagePricing?.bundleTotal ?? null;
+
   const depositPreview = useMemo(
     () =>
       previewCheckoutDeposit({
-        selectedPkg: chosenPackage,
+        selectedPkg: chosenPackage
+          ? { ...chosenPackage, price: chosenPackagePrice }
+          : null,
         packageQuantity,
         selectedServices: chosenServiceLines.map((l) => ({ service: l.svc, quantity: l.qty })),
         settings,
       }),
-    [chosenPackage, packageQuantity, chosenServiceLines, settings]
+    [chosenPackage, chosenPackagePrice, packageQuantity, chosenServiceLines, settings]
   );
 
   const toggleService = (svcId: string) => {
@@ -681,8 +693,8 @@ export const OrderPage: React.FC = () => {
                 <div className="flex items-center justify-between gap-2">
                   <span className="text-sm font-extrabold text-[#2B1D42]">{chosenPackage.name}</span>
                   <span className="text-sm font-extrabold text-[#4C2C7A] tabular-nums">
-                    {chosenPackage.price !== null && chosenPackage.price > 0
-                      ? formatPrice(chosenPackage.price * packageQuantity)
+                    {chosenPackagePrice !== null && chosenPackagePrice > 0
+                      ? formatPrice(chosenPackagePrice * packageQuantity)
                       : 'يُحدَّد من الإدارة'}
                   </span>
                 </div>
@@ -725,9 +737,13 @@ export const OrderPage: React.FC = () => {
                       {active && <Check className="w-4 h-4 text-[#6D4C9E] shrink-0" />}
                     </div>
                     <p className="text-xs font-semibold text-[#5B3A8C] mt-0.5 tabular-nums">
-                      {pkg.price !== null && pkg.price > 0
-                        ? formatPrice(pkg.price)
-                        : 'يُحدَّد من الإدارة'}
+                      {(() => {
+                        const price = getPackageBundlePricing(pkg, packageServices, services)
+                          .bundleTotal;
+                        return price !== null && price > 0
+                          ? formatPrice(price)
+                          : 'تواصل معنا';
+                      })()}
                     </p>
                   </button>
                 );
@@ -764,6 +780,9 @@ export const OrderPage: React.FC = () => {
                 const qty = selectedServices[svc.id] || 0;
                 const checked = qty > 0;
                 const hasPrice = svc.price !== null && svc.price > 0;
+                const includedLine = chosenPackagePricing?.lines.find(
+                  (line) => line.serviceId === svc.id
+                );
                 return (
                   <div
                     key={svc.id}
@@ -788,7 +807,16 @@ export const OrderPage: React.FC = () => {
                         >
                           {checked && <Check className="w-3.5 h-3.5" />}
                         </span>
-                        <span className="text-xs sm:text-sm font-bold text-[#2B1D42]">{svc.name}</span>
+                        <span className="text-xs sm:text-sm font-bold text-[#2B1D42]">
+                          {svc.name}
+                          {includedLine && (
+                            <span className="block text-[11px] font-semibold text-emerald-700">
+                              مشمولة في الباقة × {includedLine.quantity} بسعر{' '}
+                              {formatPrice(includedLine.bundleUnitPrice)}؛ الإضافة هنا كمية
+                              إضافية بسعرها المنفرد
+                            </span>
+                          )}
+                        </span>
                       </button>
                       <span className="text-xs sm:text-sm font-extrabold text-[#4C2C7A] tabular-nums shrink-0">
                         {hasPrice ? formatPrice(svc.price) : 'يُحدَّد من الإدارة'}
@@ -1151,8 +1179,8 @@ export const OrderPage: React.FC = () => {
                     {chosenPackage.name} {packageQuantity > 1 ? `× ${packageQuantity}` : ''}
                   </span>
                   <span className="font-bold text-[#4C2C7A] tabular-nums">
-                    {chosenPackage.price !== null && chosenPackage.price > 0
-                      ? formatPrice(chosenPackage.price * packageQuantity)
+                    {chosenPackagePrice !== null && chosenPackagePrice > 0
+                      ? formatPrice(chosenPackagePrice * packageQuantity)
                       : 'يُحدَّد من الإدارة'}
                   </span>
                 </div>

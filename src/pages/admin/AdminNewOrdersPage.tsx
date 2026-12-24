@@ -722,13 +722,23 @@ export const AdminNewOrdersPage: React.FC = () => {
                         : 'يُحدَّد من الإدارة'}
                     </strong>
                   </div>
-                  {selected.packageFeatures && selected.packageFeatures.length > 0 && (
+                  {selected.packageItems && selected.packageItems.length > 0 ? (
+                    <ul className="pr-4 list-disc text-xs text-[#5A4875] space-y-0.5">
+                      {selected.packageItems.map((line) => (
+                        <li key={line.serviceId}>
+                          {line.name} × {line.quantity}: منفردة{' '}
+                          {formatPrice(line.standaloneUnitPrice)} ← داخل الباقة{' '}
+                          {formatPrice(line.bundleUnitPrice)}
+                        </li>
+                      ))}
+                    </ul>
+                  ) : selected.packageFeatures && selected.packageFeatures.length > 0 ? (
                     <ul className="pr-4 list-disc text-xs text-[#5A4875] space-y-0.5">
                       {selected.packageFeatures.map((feat, i) => (
                         <li key={i}>{feat}</li>
                       ))}
                     </ul>
-                  )}
+                  ) : null}
                 </div>
               )}
               {selected.servicesItems.map((line) => (

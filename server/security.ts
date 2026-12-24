@@ -33,9 +33,19 @@ export function isAllowedRequestOrigin(params: {
 
   if (allowed.has(originUrl.origin)) return true;
 
-  // Local development only. Production origins must match the request host
-  // or the configured APP_URL exactly.
+  // A localhost origin is accepted only when the API itself is being served
+  // locally (or APP_URL is local, handled by the allowlist above). A public
+  // production API does not trust arbitrary localhost pages.
+  let requestHostname = '';
+  try {
+    requestHostname = new URL(requestUrl).hostname;
+  } catch {
+    requestHostname = '';
+  }
+  const localRequest =
+    requestHostname === 'localhost' || requestHostname === '127.0.0.1';
   return (
+    localRequest &&
     (originUrl.hostname === 'localhost' || originUrl.hostname === '127.0.0.1') &&
     (originUrl.protocol === 'http:' || originUrl.protocol === 'https:')
   );
@@ -97,4 +107,38 @@ export function pageSecurityHeaders(): Record<string, string> {
     'X-Content-Type-Options': 'nosniff',
     'X-Frame-Options': 'DENY',
   };
+}
+
+export async function readLimitedRequestText(
+  request: Request,
+  maxBytes: number
+): Promise<string> {
+  const declared = request.headers.get('content-length');
+  if (declared !== null) {
+    if (!/^\d+$/.test(declared.trim()) || Number(declared) > maxBytes) {
+      throw new Error('حجم الطلب أكبر من الحد المسموح.');
+    }
+  }
+  if (!request.body) return '';
+  const reader = request.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (!value) continue;
+    total += value.byteLength;
+    if (total > maxBytes) {
+      await reader.cancel().catch(() => undefined);
+      throw new Error('حجم الطلب أكبر من الحد المسموح.');
+    }
+    chunks.push(value);
+  }
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return new TextDecoder().decode(merged);
 }

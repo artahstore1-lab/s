@@ -32,8 +32,18 @@ export function isAllowedOrigin(req: Request): boolean {
   } catch {
     return false;
   }
-  if (allowedOrigins().has(parsed.origin)) return true;
+  const allowed = allowedOrigins();
+  if (allowed.has(parsed.origin)) return true;
+  const localConfigured = [...allowed].some((origin) => {
+    try {
+      const host = new URL(origin).hostname;
+      return host === 'localhost' || host === '127.0.0.1';
+    } catch {
+      return false;
+    }
+  });
   return (
+    (allowed.size === 0 || localConfigured) &&
     (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1') &&
     (parsed.protocol === 'http:' || parsed.protocol === 'https:')
   );
@@ -66,8 +76,18 @@ export function guardEdgeRequest(
       headers: { ...corsHeaders, 'Content-Type': 'application/json' },
     });
   }
-  const declaredLength = Number(req.headers.get('Content-Length') || 0);
-  if (Number.isFinite(declaredLength) && declaredLength > maxBodyBytes) {
+  if (req.method !== 'POST' && req.method !== 'OPTIONS') {
+    return new Response(JSON.stringify({ error: 'Method not allowed.' }), {
+      status: 405,
+      headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+    });
+  }
+  const declaredHeader = req.headers.get('Content-Length');
+  const declaredLength = Number(declaredHeader || 0);
+  if (
+    declaredHeader !== null &&
+    (!/^\d+$/.test(declaredHeader.trim()) || declaredLength > maxBodyBytes)
+  ) {
     return new Response(JSON.stringify({ error: 'Request body too large.' }), {
       status: 413,
       headers: { ...corsHeaders, 'Content-Type': 'application/json' },
@@ -92,4 +112,32 @@ export function safePublicError(error: unknown, fallback: string): string {
   if (!clean || INTERNAL_ERROR_PATTERN.test(clean)) return fallback;
   if (!/[\u0600-\u06FF]/.test(clean)) return fallback;
   return clean;
+}
+
+export async function readLimitedText(
+  req: Request,
+  maxBytes: number
+): Promise<string> {
+  if (!req.body) return '';
+  const reader = req.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (!value) continue;
+    total += value.byteLength;
+    if (total > maxBytes) {
+      await reader.cancel().catch(() => undefined);
+      throw new Error('حجم الطلب أكبر من الحد المسموح.');
+    }
+    chunks.push(value);
+  }
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return new TextDecoder().decode(merged);
 }

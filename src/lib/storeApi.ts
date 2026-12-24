@@ -3,6 +3,38 @@ import {
   DEFAULT_PROMO_BANNER,
 } from '../data/seedCatalog';
 import { getAccessToken, getSupabaseClient, initSupabaseClient } from './supabase';
+import {
+  calculateBundlePricing,
+  normalizeBundleDiscountPercent,
+  type BundlePricing,
+} from '../../shared/packagePricing';
+
+export type { BundlePricing };
+
+export function getPackageBundlePricing(
+  pkg: PackageItem,
+  links: PackageServiceLink[],
+  services: ServiceItem[]
+): BundlePricing {
+  return calculateBundlePricing(
+    links
+      .filter((link) => link.packageId === pkg.id)
+      .sort((a, b) => (a.sortOrder || 0) - (b.sortOrder || 0))
+      .map((link) => {
+        const service = services.find((item) => item.id === link.serviceId);
+        return {
+          serviceId: link.serviceId,
+          name: service?.name || link.serviceId,
+          quantity: link.quantity,
+          standaloneUnitPrice: service?.price ?? null,
+          bundleUnitPriceOverride: link.bundleUnitPrice ?? null,
+          note: link.note || '',
+        };
+      }),
+    pkg.bundleDiscountPercent || 0
+  );
+}
+
 import type {
   AdminRole,
   AppNotification,
@@ -77,8 +109,7 @@ export function getTodayIsoDate(): string {
 }
 
 export function generateId(prefix: string): string {
-  const rand = Math.random().toString(36).slice(2, 8);
-  return `${prefix}-${Date.now()}-${rand}`;
+  return `${prefix}-${crypto.randomUUID()}`;
 }
 
 export function formatTimestamp(value: unknown): number {
@@ -157,6 +188,7 @@ export function mapPackageRow(row: any): PackageItem {
     description: row.description,
     tier: row.tier,
     price: row.price === null || row.price === undefined ? null : Number(row.price),
+    bundleDiscountPercent: normalizeBundleDiscountPercent(row.bundle_discount_percent),
     isActive: Boolean(row.is_active),
     isVisible: row.is_visible === undefined || row.is_visible === null ? true : Boolean(row.is_visible),
     isMostPopular: Boolean(row.is_most_popular),
@@ -184,6 +216,10 @@ export function mapPackageServiceRow(row: any): PackageServiceLink {
     packageId: row.package_id,
     serviceId: row.service_id,
     quantity: Number(row.quantity || 1),
+    bundleUnitPrice:
+      row.bundle_unit_price === null || row.bundle_unit_price === undefined
+        ? null
+        : Number(row.bundle_unit_price),
     note: row.note || '',
     sortOrder: Number(row.sort_order || 0),
   };
@@ -996,7 +1032,7 @@ export async function adminReviewBankTransfer(
   decision: 'approved' | 'rejected',
   reviewNotes: string,
   adminUid: string,
-  adminEmail: string
+  _adminEmail: string
 ): Promise<void> {
   if (booking && Number(booking.depositRequired || 0) > 0) {
     await adminProcessOrderPayment({
@@ -1010,7 +1046,6 @@ export async function adminReviewBankTransfer(
     return;
   }
 
-  const supabase = requireSupabase();
   if (decision === 'approved') {
     await adminProcessOrderPayment({
       targetType: 'booking',
@@ -1021,15 +1056,6 @@ export async function adminReviewBankTransfer(
       amount: booking ? Math.max(0, booking.remainingAmount || booking.totalAmount) : undefined,
       notes: reviewNotes,
     });
-    const { error: tErr } = await supabase
-      .from('bank_transfers')
-      .update({
-        status: 'approved',
-        review_notes: reviewNotes.trim(),
-        reviewed_by: adminEmail,
-      })
-      .eq('id', transfer.id);
-    if (tErr) console.error(tErr.message);
     return;
   }
 
@@ -1103,7 +1129,7 @@ export async function adminSavePackage(
     subtitle: pkg.subtitle || '',
     description: pkg.description,
     tier: pkg.tier,
-    price: pkg.price,
+    bundle_discount_percent: normalizeBundleDiscountPercent(pkg.bundleDiscountPercent),
     is_active: pkg.isActive,
     is_visible: pkg.isVisible !== false,
     is_most_popular: Boolean(pkg.isMostPopular),
@@ -1132,13 +1158,19 @@ export async function adminSavePackage(
     isNew ? 'create_package' : 'update_package',
     'package',
     pkg.id,
-    `${pkg.name} | price=${pkg.price} | active=${pkg.isActive} | visible=${row.is_visible}`
+    `${pkg.name} | bundleDiscount=${row.bundle_discount_percent}% | active=${pkg.isActive} | visible=${row.is_visible}`
   );
 }
 
 export async function adminSavePackageServices(
   packageId: string,
-  links: Array<{ id?: string; serviceId: string; quantity: number; note?: string }>,
+  links: Array<{
+    id?: string;
+    serviceId: string;
+    quantity: number;
+    bundleUnitPrice?: number | null;
+    note?: string;
+  }>,
   adminUid: string,
   adminEmail: string
 ): Promise<void> {
@@ -1149,20 +1181,27 @@ export async function adminSavePackageServices(
     .eq('package_id', packageId);
   if (delErr) throw new Error(delErr.message);
 
-  if (links.length > 0) {
-    const rows = links.map((l, idx) => ({
+  const uniqueLinks = Array.from(
+    new Map(links.map((link) => [link.serviceId, link])).values()
+  );
+  if (uniqueLinks.length > 0) {
+    const rows = uniqueLinks.map((l, idx) => ({
       id: l.id || generateId('ps'),
       package_id: packageId,
       service_id: l.serviceId,
-      quantity: Math.max(1, Number(l.quantity || 1)),
-      note: (l.note || '').trim(),
+      quantity: Math.max(1, Math.floor(Number(l.quantity || 1))),
+      bundle_unit_price:
+        l.bundleUnitPrice === null || l.bundleUnitPrice === undefined
+          ? null
+          : Math.max(0, Number(l.bundleUnitPrice)),
+      note: (l.note || '').trim().slice(0, 200),
       sort_order: idx + 1,
     }));
     const { error: insErr } = await supabase.from('package_services').insert(rows);
     if (insErr) throw new Error(insErr.message);
   }
 
-  const serviceIds = links.map((l) => l.serviceId);
+  const serviceIds = uniqueLinks.map((l) => l.serviceId);
   const { error: pkgUpdErr } = await supabase
     .from('packages')
     .update({ service_ids: serviceIds })
@@ -1175,7 +1214,7 @@ export async function adminSavePackageServices(
     'update_package_services',
     'package',
     packageId,
-    `count=${links.length}`
+    `count=${uniqueLinks.length}`
   );
 }
 
@@ -1698,6 +1737,7 @@ function normalizePackageOrderPayload(raw: any): PackageOrderRecord {
         : Number(raw.package_price),
     packageQuantity: Number(raw?.package_quantity || 1),
     packageFeatures: Array.isArray(raw?.package_features) ? raw.package_features : [],
+    packageItems: Array.isArray(raw?.package_items) ? raw.package_items : [],
     servicesItems: Array.isArray(raw?.services_items) ? raw.services_items : [],
     totalAmount: totalAmt,
     depositRequired,
@@ -2026,6 +2066,7 @@ export async function adminProcessOrderPayment(params: {
           method: params.method,
           amount: params.amount,
           notes: params.notes,
+          idempotencyKey: crypto.randomUUID(),
         }),
       }
     );

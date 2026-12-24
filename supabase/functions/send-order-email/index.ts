@@ -2,7 +2,7 @@
 // Designates `send-new-order-email` as the single primary order email function and forwards authenticated requests to it
 // to eliminate duplicate or unguarded Resend calls.
 
-import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
+import { createClient } from 'https://esm.sh/@supabase/supabase-js@2.119.2';
 import { getCorsHeaders, guardEdgeRequest, safePublicError } from '../_shared/security.ts';
 
 const ROOT_ADMIN_EMAIL = 'artah.store1@gmail.com';
@@ -61,11 +61,10 @@ Deno.serve(async (req: Request) => {
     }
 
     const body = await req.json().catch(() => ({}));
-    const orderId = String(body?.orderId || body?.order?.id || '').trim();
-    const orderNumber = String(body?.order?.orderNumber || body?.orderNumber || '').trim();
-    if (!orderId && !orderNumber) {
+    const orderId = String(body?.orderId || '').trim().slice(0, 100);
+    if (!orderId) {
       return new Response(
-        JSON.stringify({ ok: false, error: 'Missing orderId or order payload.' }),
+        JSON.stringify({ ok: false, error: 'Missing orderId.' }),
         { status: 400, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
       );
     }
@@ -79,13 +78,11 @@ Deno.serve(async (req: Request) => {
           Authorization: `Bearer ${serviceRoleKey}`,
         },
         body: JSON.stringify({
-          orderId: orderId || undefined,
-          order: body?.order || undefined,
-          orderNumber: orderNumber || undefined,
-          recipientEmail: body?.recipientEmail,
-          senderEmail: body?.senderEmail,
-          adminOrderUrl: body?.adminOrderUrl,
+          orderId,
+          retryLogId:
+            typeof body?.retryLogId === 'string' ? body.retryLogId.slice(0, 100) : undefined,
         }),
+        signal: AbortSignal.timeout(20000),
       }
     );
 

@@ -1,0 +1,25 @@
+project_id = "ertah"
+
+[functions.admin-actions]
+verify_jwt = true
+
+[functions.create-booking]
+verify_jwt = true
+
+[functions.resend-webhook]
+verify_jwt = false
+
+[functions.retry-failed-email]
+verify_jwt = true
+
+[functions.send-new-order-email]
+verify_jwt = true
+
+[functions.send-order-email]
+verify_jwt = true
+
+[functions.send-test-email]
+verify_jwt = true
+
+[functions.submit-package-order]
+verify_jwt = false

@@ -9,6 +9,8 @@ import {
   DEFAULT_RECIPIENT_EMAIL,
   extractDomainFromAddress,
   isConsumerEmailDomain,
+  isValidDomainName,
+  isValidEmailAddress,
   isResendTestAddress,
   mapWebhookEventToLogUpdate,
   NEW_ORDER_EMAIL_SUBJECT,
@@ -60,8 +62,10 @@ import {
   MAX_API_BODY_BYTES,
   MAX_JSON_BODY_BYTES,
   MAX_UPLOAD_JSON_BODY_BYTES,
+  readLimitedRequestText,
   safePublicError,
 } from './security';
+import { calculateBundlePricing } from '../shared/packagePricing';
 
 const ROOT_ADMIN_EMAIL = 'artah.store1@gmail.com';
 
@@ -189,7 +193,17 @@ function getAppOrigin(c: Context, env: RuntimeEnv, defaultPort = 3000): string {
     }
   }
   try {
-    return new URL(c.req.url).origin;
+    const requestUrl = new URL(c.req.url);
+    if (
+      requestUrl.hostname === 'localhost' ||
+      requestUrl.hostname === '127.0.0.1'
+    ) {
+      return requestUrl.origin;
+    }
+    // Do not build admin links from an untrusted Host header in production.
+    // APP_URL must be configured; '#' keeps the email usable without a
+    // potentially misleading link.
+    return '#';
   } catch {
     return `http://localhost:${defaultPort}`;
   }
@@ -199,14 +213,7 @@ async function readJsonBody(
   c: Context,
   maxBytes = MAX_JSON_BODY_BYTES
 ): Promise<Record<string, unknown>> {
-  const declaredLength = Number(c.req.header('content-length') || 0);
-  if (Number.isFinite(declaredLength) && declaredLength > maxBytes) {
-    throw new Error('حجم الطلب أكبر من الحد المسموح.');
-  }
-  const text = await c.req.text();
-  if (new TextEncoder().encode(text).byteLength > maxBytes) {
-    throw new Error('حجم الطلب أكبر من الحد المسموح.');
-  }
+  const text = await readLimitedRequestText(c.req.raw, maxBytes);
   if (!text.trim()) return {};
   try {
     const parsed = JSON.parse(text) as unknown;
@@ -216,6 +223,17 @@ async function readJsonBody(
   } catch {
     return {};
   }
+}
+
+function parsePagination(c: Context): { limit: number; offset: number } {
+  const rawLimit = Number(c.req.query('limit') || 100);
+  const rawOffset = Number(c.req.query('offset') || 0);
+  return {
+    limit: Number.isFinite(rawLimit)
+      ? Math.min(200, Math.max(1, Math.floor(rawLimit)))
+      : 100,
+    offset: Number.isFinite(rawOffset) ? Math.max(0, Math.floor(rawOffset)) : 0,
+  };
 }
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
@@ -259,6 +277,7 @@ function mapPackageOrderRow(row: any): PackageOrderRecord {
         : Number(row.package_price),
     packageQuantity: Number(row.package_quantity || 1),
     packageFeatures: Array.isArray(row.package_features) ? row.package_features : [],
+    packageItems: Array.isArray(row.package_items) ? row.package_items : [],
     servicesItems: Array.isArray(row.services_items) ? row.services_items : [],
     totalAmount: totalAmt,
     depositRequired,
@@ -322,14 +341,30 @@ function mapPaymentRow(row: any): PaymentRecord {
 export function createApiApp(options: ApiAppOptions = {}) {
   const app = new Hono();
   const { smtpAdapter, defaultPort = 3000 } = options;
+  app.onError((_err, c) => {
+    for (const [name, value] of Object.entries(apiSecurityHeaders())) {
+      c.header(name, value);
+    }
+    return c.json({ error: 'حدث خطأ داخلي. حاول مرة أخرى لاحقاً.' }, 500);
+  });
 
   app.use('/api/*', async (c, next) => {
     const env = getEnv(c);
     const method = c.req.method.toUpperCase();
     const path = new URL(c.req.url).pathname;
-    const declaredLength = Number(c.req.header('content-length') || 0);
-    if (Number.isFinite(declaredLength) && declaredLength > MAX_API_BODY_BYTES) {
-      return c.json({ error: 'حجم الطلب أكبر من الحد المسموح.' }, 413);
+    const declaredHeader = c.req.header('content-length');
+    const declaredLength = Number(declaredHeader || 0);
+    const earlyError = (message: string, status: 403 | 413) => {
+      for (const [name, value] of Object.entries(apiSecurityHeaders())) {
+        c.header(name, value);
+      }
+      return c.json({ error: message }, status);
+    };
+    if (
+      declaredHeader !== undefined &&
+      (!/^\d+$/.test(declaredHeader.trim()) || declaredLength > MAX_API_BODY_BYTES)
+    ) {
+      return earlyError('حجم الطلب أكبر من الحد المسموح.', 413);
     }
     if (
       ['POST', 'PUT', 'PATCH', 'DELETE'].includes(method) &&
@@ -340,7 +375,7 @@ export function createApiApp(options: ApiAppOptions = {}) {
         appUrl: env.APP_URL,
       })
     ) {
-      return c.json({ error: 'مصدر الطلب غير مصرح به.' }, 403);
+      return earlyError('مصدر الطلب غير مصرح به.', 403);
     }
     await next();
     for (const [name, value] of Object.entries(apiSecurityHeaders())) {
@@ -420,7 +455,7 @@ export function createApiApp(options: ApiAppOptions = {}) {
     if (!dispatchOptions?.allowDuplicate && !dispatchOptions?.existingLogId) {
       const { data: existingDelivered } = await admin
         .from('email_notifications')
-        .select('id, status, provider_message_id')
+        .select('id, status, provider_message_id, updated_at, created_at')
         .eq('order_id', order.id)
         .eq('notification_type', 'new_order')
         .in('status', ['sending', 'accepted', 'delivered', 'sent'])
@@ -428,11 +463,26 @@ export function createApiApp(options: ApiAppOptions = {}) {
         .maybeSingle();
 
       if (existingDelivered) {
-        return {
-          emailStatus: 'sent',
-          emailError: '',
-          messageId: String(existingDelivered.provider_message_id || ''),
-          skippedDuplicate: true,
+        const lastTouched = Date.parse(
+          String(existingDelivered.updated_at || existingDelivered.created_at || '')
+        );
+        const staleSending =
+          existingDelivered.status === 'sending' &&
+          Number.isFinite(lastTouched) &&
+          Date.now() - lastTouched > 10 * 60 * 1000;
+        if (!staleSending) {
+          return {
+            emailStatus: 'sent',
+            emailError: '',
+            messageId: String(existingDelivered.provider_message_id || ''),
+            skippedDuplicate: true,
+          };
+        }
+        // Recover a crashed claim through the normal retry claim path.
+        dispatchOptions = {
+          ...dispatchOptions,
+          existingLogId: String(existingDelivered.id),
+          retryCount: 1,
         };
       }
     }
@@ -440,7 +490,7 @@ export function createApiApp(options: ApiAppOptions = {}) {
     const adminUrl = `${appOrigin}/admin/orders?order=${encodeURIComponent(order.orderNumber)}`;
     const logId =
       dispatchOptions?.existingLogId ||
-      `eml-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+      `eml-${crypto.randomUUID()}`;
 
     if (dispatchOptions?.existingLogId) {
       const { data: claimedRetry, error: claimErr } = await admin
@@ -482,6 +532,9 @@ export function createApiApp(options: ApiAppOptions = {}) {
         status: 'sending',
         retry_count: dispatchOptions?.retryCount || 0,
         error_message: '',
+        idempotency_key: dispatchOptions?.allowDuplicate
+          ? `new_order:${order.id}:${logId}`
+          : `new_order:${order.id}`,
       });
       if (lockErr) {
         if (lockErr.code === '23505') {
@@ -579,7 +632,7 @@ export function createApiApp(options: ApiAppOptions = {}) {
             .maybeSingle();
           if (adminRoleRow?.uid) {
             await admin.from('notifications').insert({
-              id: `ntf-${Date.now()}-emlfail`,
+              id: `ntf-${randomHex(16)}`,
               target_role: 'admin',
               user_id: adminRoleRow.uid,
               created_by: 'system',
@@ -802,11 +855,42 @@ export function createApiApp(options: ApiAppOptions = {}) {
       ) {
         return c.json({ error: 'مسار الإيصال غير صالح.' }, 400);
       }
+      const [paymentRef, orderRef, transferRef] = await Promise.all([
+        admin.from('payments').select('id').eq('receipt_path', receiptPath).limit(1).maybeSingle(),
+        admin
+          .from('package_orders')
+          .select('id')
+          .eq('receipt_path', receiptPath)
+          .limit(1)
+          .maybeSingle(),
+        admin
+          .from('bank_transfers')
+          .select('id')
+          .eq('receipt_path', receiptPath)
+          .limit(1)
+          .maybeSingle(),
+      ]);
+      const referencedId =
+        paymentRef.data?.id || orderRef.data?.id || transferRef.data?.id || '';
+      if (!referencedId) {
+        return c.json({ error: 'الإيصال غير مرتبط بسجل دفع معروف.' }, 404);
+      }
       const client = admin;
 
       const { data, error } = await client.storage
         .from('ertah-receipts')
-        .createSignedUrl(receiptPath, 60 * 15);
+        .createSignedUrl(receiptPath, 60 * 5);
+      if (!error) {
+        await admin.from('audit_logs').insert({
+          id: `log-${randomHex(16)}`,
+          actor_uid: auth.user.id,
+          actor_email: auth.user.email || 'admin',
+          action: 'view_receipt',
+          entity_type: 'receipt',
+          entity_id: String(referencedId),
+          details: 'signed receipt URL issued',
+        });
+      }
 
       if (error) {
         return c.json({ error: safePublicError(error, 'تعذر إتمام الطلب.') }, 400);
@@ -833,7 +917,7 @@ export function createApiApp(options: ApiAppOptions = {}) {
 
       const admin = getSupabaseAdmin(env);
       if (!admin) {
-        return c.json({ error: 'مفتاح SUPABASE_SERVICE_ROLE_KEY غير مضاف في الخادم.' }, 503);
+        return c.json({ error: 'إعدادات الخادم غير مكتملة.' }, 503);
       }
       const limited = await enforceRateLimit(c, admin, 'assign_role', auth.user.id, 20);
       if (limited) return limited;
@@ -849,14 +933,21 @@ export function createApiApp(options: ApiAppOptions = {}) {
       const targetEmail = String(email || '').trim().toLowerCase();
 
       if (!targetUid && targetEmail) {
-        const { data: usersList } = await admin.auth.admin.listUsers({
-          page: 1,
-          perPage: 1000,
-        });
-        const found = (usersList?.users || []).find(
-          (u: { id: string; email?: string }) =>
-            (u.email || '').toLowerCase() === targetEmail
-        );
+        let found: { id: string; email?: string } | undefined;
+        for (let page = 1; page <= 20 && !found; page++) {
+          const { data: usersList, error: listErr } = await admin.auth.admin.listUsers({
+            page,
+            perPage: 1000,
+          });
+          if (listErr) {
+            return c.json({ error: 'تعذر البحث عن المستخدم.' }, 500);
+          }
+          found = (usersList?.users || []).find(
+            (u: { id: string; email?: string }) =>
+              (u.email || '').toLowerCase() === targetEmail
+          );
+          if (!usersList?.users?.length || usersList.users.length < 1000) break;
+        }
         if (!found) {
           return c.json({ error: 'لم يتم العثور على مستخدم مسجل بهذا البريد الإلكتروني.' }, 404);
         }
@@ -867,10 +958,18 @@ export function createApiApp(options: ApiAppOptions = {}) {
         return c.json({ error: 'يرجى تحديد UID المستخدم أو بريده الإلكتروني.' }, 400);
       }
 
-      const { data: targetUserData } = await admin.auth.admin.getUserById(targetUid);
-      const resolvedTargetEmail = (
-        targetUserData?.user?.email || targetEmail
-      ).toLowerCase();
+      const { data: targetUserData, error: targetUserErr } =
+        await admin.auth.admin.getUserById(targetUid);
+      if (targetUserErr || !targetUserData?.user) {
+        return c.json({ error: 'المستخدم المستهدف غير موجود.' }, 404);
+      }
+      if (!targetUserData.user.email || !targetUserData.user.email_confirmed_at) {
+        return c.json(
+          { error: 'يجب أن يؤكد المستخدم بريده الإلكتروني قبل منحه صلاحية إدارة.' },
+          409
+        );
+      }
+      const resolvedTargetEmail = targetUserData.user.email.toLowerCase();
       if (resolvedTargetEmail === ROOT_ADMIN_EMAIL && !caller?.isRoot) {
         return c.json({ error: 'لا يمكن تعديل صلاحية حساب المالك.' }, 403);
       }
@@ -916,7 +1015,7 @@ export function createApiApp(options: ApiAppOptions = {}) {
 
       const { error } = await admin.from('admin_roles').upsert({
         uid: targetUid,
-        email: resolvedTargetEmail || existingRole?.email || '',
+        email: resolvedTargetEmail,
         name: String(body.name || '').trim().slice(0, 120),
         role: cleanRole,
         active: targetActive,
@@ -927,7 +1026,7 @@ export function createApiApp(options: ApiAppOptions = {}) {
       }
 
       await admin.from('audit_logs').insert({
-        id: `log-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        id: `log-${crypto.randomUUID()}`,
         actor_uid: auth.user.id,
         actor_email: auth.user.email || 'admin',
         action: 'assign_admin_role',
@@ -963,10 +1062,11 @@ export function createApiApp(options: ApiAppOptions = {}) {
       const paymentMethod = String(body.paymentMethod || '').trim();
       const notes = String(body.notes || '').trim().slice(0, 2000);
       const packageId = String(body.packageId || '').trim().slice(0, 80);
-      const packageQuantity = Math.max(
-        1,
-        Math.min(20, Math.floor(Number(body.packageQuantity || 1)))
-      );
+      const rawPackageQuantity = Number(body.packageQuantity ?? 1);
+      if (!Number.isFinite(rawPackageQuantity) || rawPackageQuantity < 1 || rawPackageQuantity > 20) {
+        return c.json({ error: 'كمية الباقة غير صحيحة.' }, 400);
+      }
+      const packageQuantity = Math.floor(rawPackageQuantity);
       const rawServices = Array.isArray(body.services) ? body.services.slice(0, 30) : [];
       const bankName = String(body.bankName || '').trim().slice(0, 120);
       const accountHolder = String(body.accountHolder || '').trim().slice(0, 120);
@@ -1001,9 +1101,19 @@ export function createApiApp(options: ApiAppOptions = {}) {
         if (!/^\d{4}-\d{2}-\d{2}$/.test(eventDate)) {
           return c.json({ error: 'صيغة تاريخ المناسبة غير صحيحة.' }, 400);
         }
+        const parsedDate = new Date(`${eventDate}T00:00:00Z`);
+        if (
+          Number.isNaN(parsedDate.getTime()) ||
+          parsedDate.toISOString().slice(0, 10) !== eventDate
+        ) {
+          return c.json({ error: 'تاريخ المناسبة غير صحيح.' }, 400);
+        }
         if (eventDate < todayIso) {
           return c.json({ error: 'لا يمكن اختيار تاريخ سابق لتاريخ اليوم.' }, 400);
         }
+      }
+      if (eventTime && !/^([01]\d|2[0-3]):[0-5]\d$/.test(eventTime)) {
+        return c.json({ error: 'صيغة وقت المناسبة غير صحيحة.' }, 400);
       }
 
       // Validate optional receipt image BEFORE calling Supabase
@@ -1059,11 +1169,12 @@ export function createApiApp(options: ApiAppOptions = {}) {
       let chosenPkgName = '';
       let chosenPkgPrice: number | null = null;
       let chosenPkgFeatures: string[] = [];
+      let chosenPkgItems: PackageOrderRecord['packageItems'] = [];
       const pricedLines: PricedOrderLineInput[] = [];
 
       if (packageId) {
         const pkgRow = (dbPackages || []).find((p) => p.id === packageId);
-        if (!pkgRow || pkgRow.is_visible === false) {
+        if (!pkgRow || pkgRow.is_visible === false || pkgRow.is_active === false) {
           return c.json({ error: 'الباقة المختارة غير موجودة أو غير متاحة.' }, 400);
         }
         if (
@@ -1077,9 +1188,47 @@ export function createApiApp(options: ApiAppOptions = {}) {
           );
         }
         chosenPkgName = pkgRow.name;
-        const rawP =
-          pkgRow.price === null || pkgRow.price === undefined ? null : Number(pkgRow.price);
-        chosenPkgPrice = rawP !== null && Number.isFinite(rawP) && rawP > 0 ? rawP : null;
+        const bundleLinks = (dbPkgServices || []).filter(
+          (ps) => ps.package_id === packageId
+        );
+        const bundlePricing = calculateBundlePricing(
+          bundleLinks.map((ps) => {
+            const svc = (dbServices || []).find((item) => item.id === ps.service_id);
+            return {
+              serviceId: ps.service_id,
+              name: svc?.name || ps.service_id,
+              quantity: Number(ps.quantity || 1),
+              standaloneUnitPrice:
+                svc?.is_active === false || svc?.price === null || svc?.price === undefined
+                  ? null
+                  : Number(svc.price),
+              bundleUnitPriceOverride:
+                ps.bundle_unit_price === null || ps.bundle_unit_price === undefined
+                  ? null
+                  : Number(ps.bundle_unit_price),
+              note: ps.note || '',
+            };
+          }),
+          pkgRow.bundle_discount_percent || 0
+        );
+        if (bundleLinks.length > 0 && bundlePricing.isPriced && !bundlePricing.isDiscounted) {
+          return c.json(
+            { error: 'هذه الباقة غير مهيأة بسعر مخفض صحيح حالياً.' },
+            409
+          );
+        }
+        chosenPkgPrice = bundlePricing.isPriced ? bundlePricing.bundleTotal : null;
+        chosenPkgItems = bundlePricing.lines.map((line) => ({
+          serviceId: line.serviceId,
+          name: line.name,
+          quantity: line.quantity,
+          standaloneUnitPrice: line.standaloneUnitPrice,
+          bundleUnitPrice: line.bundleUnitPrice,
+          standaloneLineTotal: line.standaloneLineTotal,
+          bundleLineTotal: line.bundleLineTotal,
+          savings: line.savings,
+          note: line.note || '',
+        }));
 
         const linkedNames = (dbPkgServices || [])
           .filter((ps) => ps.package_id === packageId)
@@ -1113,11 +1262,21 @@ export function createApiApp(options: ApiAppOptions = {}) {
       }
 
       const serviceLines: PackageOrderServiceLine[] = [];
+      const mergedServices = new Map<string, number>();
       for (const item of rawServices) {
-        const sId = String((item as Record<string, unknown>)?.id || '').trim();
+        const sId = String((item as Record<string, unknown>)?.id || '').trim().slice(0, 80);
         if (!sId) continue;
+        const rawQty = Number((item as Record<string, unknown>)?.quantity ?? 1);
+        if (!Number.isFinite(rawQty) || rawQty < 1 || rawQty > 100) {
+          return c.json({ error: 'كمية إحدى الخدمات غير صحيحة.' }, 400);
+        }
+        mergedServices.set(sId, (mergedServices.get(sId) || 0) + Math.floor(rawQty));
+      }
+      for (const [sId, mergedQty] of mergedServices) {
         const svcRow = (dbServices || []).find((s) => s.id === sId);
-        if (!svcRow) continue;
+        if (!svcRow || svcRow.is_active === false) {
+          return c.json({ error: 'إحدى الخدمات المختارة غير متاحة.' }, 400);
+        }
         if (
           Array.isArray(svcRow.cities) &&
           svcRow.cities.length > 0 &&
@@ -1129,8 +1288,13 @@ export function createApiApp(options: ApiAppOptions = {}) {
           );
         }
         const maxQty = svcRow.allow_quantity ? Math.max(1, Number(svcRow.max_quantity || 20)) : 1;
-        const rawQty = Number((item as Record<string, unknown>)?.quantity || 1);
-        const qty = Math.max(1, Math.min(maxQty, Math.floor(rawQty)));
+        if (mergedQty > maxQty) {
+          return c.json(
+            { error: `الكمية القصوى لخدمة "${svcRow.name}" هي ${maxQty}.` },
+            400
+          );
+        }
+        const qty = mergedQty;
         const rawUnit =
           svcRow.price === null || svcRow.price === undefined ? null : Number(svcRow.price);
         const unitPrice = rawUnit !== null && Number.isFinite(rawUnit) && rawUnit > 0 ? rawUnit : null;
@@ -1224,6 +1388,32 @@ export function createApiApp(options: ApiAppOptions = {}) {
         );
       }
 
+      let slotReserved = false;
+      if (financials.requiresSchedule && eventDate && eventTime) {
+        const { error: reserveErr } = await admin.rpc('reserve_package_order_slot', {
+          p_city: city,
+          p_event_date: eventDate,
+          p_event_time: eventTime,
+          p_order_id: '',
+        });
+        if (reserveErr) {
+          return c.json(
+            { error: safePublicError(reserveErr, 'هذا الموعد غير متاح.') },
+            409
+          );
+        }
+        slotReserved = true;
+      }
+      const releaseSlot = async () => {
+        if (!slotReserved) return;
+        slotReserved = false;
+        await admin.rpc('release_package_order_slot', {
+          p_city: city,
+          p_event_date: eventDate,
+          p_event_time: eventTime,
+        });
+      };
+
       // Optional caller authentication so order links to customer account if signed in
       const callerAuth = await authenticateRequest(c, env);
 
@@ -1232,9 +1422,8 @@ export function createApiApp(options: ApiAppOptions = {}) {
         2,
         '0'
       )}${String(now.getDate()).padStart(2, '0')}`;
-      const rand4 = Math.floor(1000 + Math.random() * 9000);
-      const orderId = `ord-${Date.now()}-${rand4}`;
-      const orderNumber = `ERT-ORD-${yymmdd}-${rand4}`;
+      const orderId = `ord-${randomHex(16)}`;
+      const orderNumber = `ERT-ORD-${yymmdd}-${randomHex(4).toUpperCase()}`;
 
       // Upload optional bank transfer receipt to private bucket `ertah-receipts`
       let uploadedReceiptPath = '';
@@ -1253,6 +1442,7 @@ export function createApiApp(options: ApiAppOptions = {}) {
             upsert: false,
           });
         if (uploadErr) {
+          await releaseSlot();
           return c.json({ error: `تعذر رفع صورة إيصال التحويل.` }, 400);
         }
         uploadedReceiptPath = storagePath;
@@ -1281,6 +1471,7 @@ export function createApiApp(options: ApiAppOptions = {}) {
         package_price: chosenPkgPrice,
         package_quantity: packageQuantity,
         package_features: chosenPkgFeatures,
+        package_items: chosenPkgItems,
         services_items: serviceLines,
         total_amount:
           financials.totalAmount > 0 ? financials.totalAmount : financials.hasUnpricedItems ? null : 0,
@@ -1313,6 +1504,7 @@ export function createApiApp(options: ApiAppOptions = {}) {
         if (uploadedReceiptPath) {
           await admin.storage.from('ertah-receipts').remove([uploadedReceiptPath]).catch(() => undefined);
         }
+        await releaseSlot();
         return c.json({ error: 'تعذر حفظ الطلب. تحقق من البيانات وحاول مرة أخرى.' }, 400);
       }
 
@@ -1323,7 +1515,7 @@ export function createApiApp(options: ApiAppOptions = {}) {
         const ledgerStatus: PaymentStatus =
           paymentMethod === 'bank_transfer' && uploadedReceiptPath ? 'pending_verification' : 'unpaid';
         const { error: payInsErr } = await admin.from('payments').insert({
-          id: `pay-${Date.now()}-${rand4}`,
+          id: `pay-${randomHex(16)}`,
           booking_id: null,
           package_order_id: orderId,
           user_id: callerAuth?.user.id || null,
@@ -1345,6 +1537,7 @@ export function createApiApp(options: ApiAppOptions = {}) {
           if (uploadedReceiptPath) {
             await admin.storage.from('ertah-receipts').remove([uploadedReceiptPath]).catch(() => undefined);
           }
+          await releaseSlot();
           return c.json({ error: `تعذر حفظ سجل الدفع للطلب.` }, 500);
         }
       }
@@ -1375,7 +1568,7 @@ export function createApiApp(options: ApiAppOptions = {}) {
           const tokenHash = await sha256Hex(receiptUploadToken);
           const expiresAt = new Date(Date.now() + 48 * 60 * 60 * 1000).toISOString();
           const { error: tokInsErr } = await admin.from('package_order_tokens').insert({
-            id: `pot-${Date.now()}-${rand4}`,
+            id: `pot-${randomHex(16)}`,
             order_id: orderId,
             token_hash: tokenHash,
             expires_at: expiresAt,
@@ -1383,6 +1576,7 @@ export function createApiApp(options: ApiAppOptions = {}) {
           if (tokInsErr) {
             await admin.from('payments').delete().eq('package_order_id', orderId);
             await admin.from('package_orders').delete().eq('id', orderId);
+            await releaseSlot();
             return c.json(
               {
                 error: `تعذر إصدار رمز رفع الإيصال للطلب.`,
@@ -1426,7 +1620,7 @@ export function createApiApp(options: ApiAppOptions = {}) {
         const targetUid = adminRoleRows?.[0]?.uid || callerAuth?.user.id;
         if (targetUid) {
           await admin.from('notifications').insert({
-            id: `ntf-${Date.now()}-${rand4}`,
+            id: `ntf-${randomHex(16)}`,
             target_role: 'admin',
             user_id: targetUid,
             created_by: callerAuth?.user.id || 'guest',
@@ -1508,6 +1702,7 @@ export function createApiApp(options: ApiAppOptions = {}) {
       );
       if (orderLimited) return orderLimited;
 
+      const callerAuthEarly = await authenticateRequest(c, env);
       const parsedReceipt = parseDataUrl(receiptDataUrl);
       const { data: orderRow, error: orderErr } = await admin
         .from('package_orders')
@@ -1516,19 +1711,10 @@ export function createApiApp(options: ApiAppOptions = {}) {
         .maybeSingle();
 
       if (orderErr || !orderRow) {
-        return c.json({ error: 'الطلب غير موجود.' }, 404);
-      }
-      if (orderRow.payment_method !== 'bank_transfer') {
-        return c.json({ error: 'طريقة الدفع لهذا الطلب ليست تحويلاً بنكياً.' }, 400);
-      }
-      if (orderRow.status === 'cancelled' || orderRow.status === 'rejected') {
-        return c.json({ error: 'لا يمكن رفع إيصال لطلب ملغى أو مرفوض.' }, 400);
-      }
-      if (orderRow.payment_status === 'paid') {
-        return c.json({ error: 'تم سداد وإقفال المدفوعات لهذا الطلب مسبقاً.' }, 400);
+        return c.json({ error: 'بيانات رفع الإيصال غير صالحة.' }, 403);
       }
 
-      const callerAuth = await authenticateRequest(c, env);
+      const callerAuth = callerAuthEarly;
       const isAdminCaller = callerAuth ? await verifyAdminCaller(env, callerAuth.user, 'manager') : false;
       const isOwner = Boolean(
         callerAuth && orderRow.user_id && orderRow.user_id === callerAuth.user.id
@@ -1569,6 +1755,23 @@ export function createApiApp(options: ApiAppOptions = {}) {
           .eq('used_at', claimedToken.claimIso);
       };
 
+      if (orderRow.payment_method !== 'bank_transfer') {
+        await releaseClaimedToken();
+        return c.json({ error: 'طريقة الدفع لهذا الطلب ليست تحويلاً بنكياً.' }, 400);
+      }
+      if (
+        orderRow.status === 'cancelled' ||
+        orderRow.status === 'rejected' ||
+        orderRow.status === 'completed'
+      ) {
+        await releaseClaimedToken();
+        return c.json({ error: 'لا يمكن رفع إيصال لهذا الطلب في حالته الحالية.' }, 400);
+      }
+      if (orderRow.payment_status === 'paid') {
+        await releaseClaimedToken();
+        return c.json({ error: 'تم سداد وإقفال المدفوعات لهذا الطلب مسبقاً.' }, 400);
+      }
+
       const ext =
         parsedReceipt.mime === 'image/png'
           ? 'png'
@@ -1606,13 +1809,19 @@ export function createApiApp(options: ApiAppOptions = {}) {
             : orderRow.deposit_status || 'not_required',
         })
         .eq('id', orderId)
+        .eq('status', orderRow.status)
+        .eq('payment_status', orderRow.payment_status)
+        .eq('updated_at', orderRow.updated_at)
         .select('*')
-        .single();
+        .maybeSingle();
 
       if (updErr || !updatedOrder) {
         await admin.storage.from('ertah-receipts').remove([storagePath]).catch(() => undefined);
         await releaseClaimedToken();
-        return c.json({ error: 'تعذر تحديث بيانات الإيصال للطلب.' }, 400);
+        return c.json(
+          { error: 'تغيّرت حالة الطلب أثناء الرفع. حدّث الصفحة وحاول مرة أخرى.' },
+          409
+        );
       }
 
       const targetKind: PaymentKind = depositNotYetConfirmed
@@ -1626,8 +1835,9 @@ export function createApiApp(options: ApiAppOptions = {}) {
 
       const { data: existingOpenPay, error: openPayErr } = await admin
         .from('payments')
-        .select('id, status')
+        .select('id, status, receipt_path')
         .eq('package_order_id', orderId)
+        .eq('payment_kind', targetKind)
         .in('status', ['unpaid', 'pending_verification'])
         .order('created_at', { ascending: false })
         .limit(1)
@@ -1644,7 +1854,8 @@ export function createApiApp(options: ApiAppOptions = {}) {
             payment_status: orderRow.payment_status,
             deposit_status: orderRow.deposit_status,
           })
-          .eq('id', orderId);
+          .eq('id', orderId)
+          .eq('receipt_path', storagePath);
         await admin.storage.from('ertah-receipts').remove([storagePath]).catch(() => undefined);
         await releaseClaimedToken();
         return c.json({ error: `تعذر قراءة سجل الدفعات.` }, 500);
@@ -1661,7 +1872,8 @@ export function createApiApp(options: ApiAppOptions = {}) {
             transfer_ref: transferRef,
             review_notes: '',
           })
-          .eq('id', existingOpenPay.id);
+          .eq('id', existingOpenPay.id)
+          .in('status', ['unpaid', 'pending_verification']);
         if (payUpdErr) {
           await admin
             .from('package_orders')
@@ -1680,7 +1892,7 @@ export function createApiApp(options: ApiAppOptions = {}) {
         }
       } else {
         const { error: payInsErr } = await admin.from('payments').insert({
-          id: `pay-${Date.now()}-${Math.floor(1000 + Math.random() * 9000)}`,
+          id: `pay-${randomHex(16)}`,
           booking_id: null,
           package_order_id: orderId,
           user_id: orderRow.user_id || null,
@@ -1715,6 +1927,13 @@ export function createApiApp(options: ApiAppOptions = {}) {
         }
       }
 
+      const oldReceiptPath = String(orderRow.receipt_path || '');
+      if (oldReceiptPath && oldReceiptPath !== storagePath) {
+        await admin.storage
+          .from('ertah-receipts')
+          .remove([oldReceiptPath])
+          .catch(() => undefined);
+      }
       return c.json({
         ok: true,
         receiptPath: storagePath,
@@ -1737,11 +1956,13 @@ export function createApiApp(options: ApiAppOptions = {}) {
       if (!admin) {
         return c.json({ error: 'إعدادات Supabase غير مكتملة.' }, 503);
       }
+      const { limit, offset } = parsePagination(c);
       const { data, error } = await admin
         .from('package_orders')
         .select('*')
         .eq('user_id', auth.user.id)
-        .order('created_at', { ascending: false });
+        .order('created_at', { ascending: false })
+        .range(offset, offset + limit - 1);
 
       if (error) {
         return c.json({ error: safePublicError(error, 'تعذر إتمام الطلب.') }, 400);
@@ -1757,7 +1978,8 @@ export function createApiApp(options: ApiAppOptions = {}) {
     try {
       const env = getEnv(c);
       const auth = await authenticateRequest(c, env);
-      if (!auth || !(await verifyAdminCaller(env, auth.user, 'staff'))) {
+      const caller = auth ? await resolveAdminCaller(env, auth.user) : null;
+      if (!auth || !hasAdminRole(caller?.role, 'staff')) {
         return c.json({ error: 'صلاحية الإدارة مطلوبة.' }, 403);
       }
       const admin = getSupabaseAdmin(env);
@@ -1765,15 +1987,31 @@ export function createApiApp(options: ApiAppOptions = {}) {
         return c.json({ error: 'إعدادات Supabase غير مكتملة.' }, 503);
       }
 
+      const { limit, offset } = parsePagination(c);
       const { data, error } = await admin
         .from('package_orders')
         .select('*')
-        .order('created_at', { ascending: false });
+        .order('created_at', { ascending: false })
+        .range(offset, offset + limit - 1);
 
       if (error) {
         return c.json({ error: safePublicError(error, 'تعذر إتمام الطلب.') }, 400);
       }
-      return c.json({ orders: (data || []).map(mapPackageOrderRow) });
+      const isManager = hasAdminRole(caller?.role, 'manager');
+      return c.json({
+        orders: (data || []).map((row) => {
+          const order = mapPackageOrderRow(row);
+          if (!isManager) {
+            order.receiptPath = '';
+            order.adminNotes = '';
+            order.emailError = '';
+            order.bankName = '';
+            order.accountHolder = '';
+            order.transferRef = '';
+          }
+          return order;
+        }),
+      });
     } catch (err) {
       return c.json({ error: safePublicError(err, 'تعذر تحميل الطلبات') }, 500);
     }
@@ -1811,11 +2049,40 @@ export function createApiApp(options: ApiAppOptions = {}) {
           400
         );
       }
-      const patch: Record<string, unknown> = {};
+      if (
+        body.status !== undefined &&
+        (typeof body.status !== 'string' ||
+          !allowedStatuses.includes(body.status as PackageOrderStatus))
+      ) {
+        return c.json({ error: 'حالة الطلب غير صالحة.' }, 400);
+      }
+      const { data: currentOrder } = await admin
+        .from('package_orders')
+        .select('status, updated_at')
+        .eq('id', id)
+        .maybeSingle();
+      if (!currentOrder) {
+        return c.json({ error: 'الطلب غير موجود.' }, 404);
+      }
+      const transitions: Record<string, PackageOrderStatus[]> = {
+        new_pending_review: ['approved', 'rejected', 'cancelled'],
+        approved: ['in_progress', 'completed', 'cancelled'],
+        in_progress: ['completed', 'cancelled'],
+        completed: [],
+        rejected: [],
+        cancelled: [],
+      };
       if (
         typeof body.status === 'string' &&
-        allowedStatuses.includes(body.status as PackageOrderStatus)
+        body.status !== currentOrder.status &&
+        !(transitions[String(currentOrder.status)] || []).includes(
+          body.status as PackageOrderStatus
+        )
       ) {
+        return c.json({ error: 'انتقال حالة الطلب غير مسموح.' }, 409);
+      }
+      const patch: Record<string, unknown> = {};
+      if (typeof body.status === 'string') {
         patch.status = body.status;
       }
       if (body.adminNotes !== undefined) {
@@ -1830,15 +2097,16 @@ export function createApiApp(options: ApiAppOptions = {}) {
         .from('package_orders')
         .update(patch)
         .eq('id', id)
+        .eq('updated_at', currentOrder.updated_at)
         .select('*')
-        .single();
+        .maybeSingle();
 
       if (error || !data) {
         return c.json({ error: 'تعذر تحديث الطلب.' }, 400);
       }
 
       await admin.from('audit_logs').insert({
-        id: `log-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        id: `log-${randomHex(16)}`,
         actor_uid: auth.user.id,
         actor_email: auth.user.email || 'admin',
         action: 'update_package_order',
@@ -1883,11 +2151,13 @@ export function createApiApp(options: ApiAppOptions = {}) {
       }
 
       const col = targetType === 'booking' ? 'booking_id' : 'package_order_id';
+      const { limit, offset } = parsePagination(c);
       const { data: payRows, error } = await admin
         .from('payments')
         .select('*')
         .eq(col, id)
-        .order('created_at', { ascending: false });
+        .order('created_at', { ascending: false })
+        .range(offset, offset + limit - 1);
 
       if (error) {
         return c.json({ error: safePublicError(error, 'تعذر إتمام الطلب.') }, 400);
@@ -1916,11 +2186,13 @@ export function createApiApp(options: ApiAppOptions = {}) {
       const targetType = c.req.query('targetType') === 'booking' ? 'booking' : 'package_order';
       const col = targetType === 'booking' ? 'booking_id' : 'package_order_id';
 
+      const { limit, offset } = parsePagination(c);
       const { data, error } = await admin
         .from('payments')
         .select('*')
         .eq(col, id)
-        .order('created_at', { ascending: false });
+        .order('created_at', { ascending: false })
+        .range(offset, offset + limit - 1);
 
       if (error) {
         return c.json({ error: safePublicError(error, 'تعذر إتمام الطلب.') }, 400);
@@ -1967,6 +2239,34 @@ export function createApiApp(options: ApiAppOptions = {}) {
           : null;
       const notes = String(body.notes || '').slice(0, 600);
       const actorEmail = auth.user.email || auth.user.id;
+      if (
+        amount !== null &&
+        (!Number.isFinite(amount) || amount <= 0 || amount > 1000000)
+      ) {
+        return c.json({ error: 'مبلغ الدفعة غير صحيح.' }, 400);
+      }
+      const idempotencyKey = String(
+        body.idempotencyKey || c.req.header('idempotency-key') || ''
+      )
+        .trim()
+        .slice(0, 160);
+      if (idempotencyKey) {
+        const { error: claimErr } = await admin
+          .from('financial_action_idempotency')
+          .insert({
+            idempotency_key: `${auth.user.id}:${idempotencyKey}`,
+            actor_uid: auth.user.id,
+            target_type: targetType,
+            target_id: id,
+            action,
+          });
+        if (claimErr?.code === '23505') {
+          return c.json({ ok: true, skippedDuplicate: true });
+        }
+        if (claimErr) {
+          return c.json({ error: 'تعذر التحقق من تكرار العملية المالية.' }, 503);
+        }
+      }
 
       // Primary atomic execution via PostgreSQL RPC `admin_process_ertah_payment`
       const { data: rpcRes, error: rpcErr } = await admin.rpc('admin_process_ertah_payment', {
@@ -1981,6 +2281,12 @@ export function createApiApp(options: ApiAppOptions = {}) {
       });
 
       if (rpcErr) {
+        if (idempotencyKey) {
+          await admin
+            .from('financial_action_idempotency')
+            .delete()
+            .eq('idempotency_key', `${auth.user.id}:${idempotencyKey}`);
+        }
         return c.json(
           { error: safePublicError(rpcErr, 'تعذر تنفيذ العملية المالية.') },
           400
@@ -2018,7 +2324,7 @@ export function createApiApp(options: ApiAppOptions = {}) {
         };
         try {
           await admin.from('notifications').insert({
-            id: `ntf-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+            id: `ntf-${crypto.randomUUID()}`,
             target_role: 'user',
             user_id: updatedParent.user_id,
             created_by: auth.user.id,
@@ -2316,14 +2622,21 @@ export function createApiApp(options: ApiAppOptions = {}) {
       const b = await readJsonBody(c);
       const provider = b.provider === 'smtp' ? 'smtp' : 'resend';
       const recipientEmail = String(b.recipientEmail || DEFAULT_RECIPIENT_EMAIL).trim();
-      if (!recipientEmail || !recipientEmail.includes('@')) {
+      if (!isValidEmailAddress(recipientEmail)) {
         return c.json({ error: 'يرجى إدخال بريد إلكتروني مستلم صحيح.' }, 400);
       }
 
-      const senderEmail = String(b.senderEmail || '').trim();
-      const fromName = String(b.fromName || DEFAULT_FROM_NAME).trim() || DEFAULT_FROM_NAME;
-      const replyTo = String(b.replyTo || '').trim();
-      if (replyTo && !replyTo.includes('@')) {
+      const senderEmail = String(b.senderEmail || '').trim().slice(0, 254);
+      if (senderEmail && !isValidEmailAddress(senderEmail)) {
+        return c.json({ error: 'بريد المرسل غير صالح.' }, 400);
+      }
+      const fromName =
+        String(b.fromName || DEFAULT_FROM_NAME)
+          .replace(/[\r\n<>"]/g, '')
+          .trim()
+          .slice(0, 80) || DEFAULT_FROM_NAME;
+      const replyTo = String(b.replyTo || '').trim().slice(0, 254);
+      if (replyTo && !isValidEmailAddress(replyTo)) {
         return c.json({ error: 'بريد الرد (Reply-To) غير صالح.' }, 400);
       }
 
@@ -2332,7 +2645,11 @@ export function createApiApp(options: ApiAppOptions = {}) {
         : extractDomainFromAddress(senderEmail);
       const sendingDomain = String(b.sendingDomain || derivedDomain || '')
         .trim()
-        .toLowerCase();
+        .toLowerCase()
+        .slice(0, 253);
+      if (sendingDomain && !isValidDomainName(sendingDomain)) {
+        return c.json({ error: 'نطاق الإرسال غير صالح.' }, 400);
+      }
 
       if (provider === 'resend' && senderEmail) {
         const senderDom = extractDomainFromAddress(senderEmail);
@@ -2365,10 +2682,11 @@ export function createApiApp(options: ApiAppOptions = {}) {
         connection_status:
           !currentCfg.resendApiKey && provider === 'resend' ? 'needs_setup' : undefined,
         webhooks_enabled: Boolean(b.webhooksEnabled),
-        smtp_host: String(b.smtpHost || '').trim(),
-        smtp_port: Math.max(1, Math.min(65535, Number(b.smtpPort) || 587)),
-        smtp_secure: Boolean(b.smtpSecure),
-        smtp_user: String(b.smtpUser || '').trim(),
+        // SMTP host/port/user are environment-only; clear legacy DB values.
+        smtp_host: '',
+        smtp_port: 587,
+        smtp_secure: false,
+        smtp_user: '',
         notifications_enabled: b.notificationsEnabled !== false,
         notification_preferences: prefs,
       };
@@ -2383,7 +2701,7 @@ export function createApiApp(options: ApiAppOptions = {}) {
       }
 
       await admin.from('audit_logs').insert({
-        id: `log-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        id: `log-${crypto.randomUUID()}`,
         actor_uid: auth.user.id,
         actor_email: auth.user.email || 'admin',
         action: 'update_email_settings',
@@ -2662,6 +2980,10 @@ export function createApiApp(options: ApiAppOptions = {}) {
       const appOrigin = getAppOrigin(c, env, defaultPort);
 
       for (const row of items) {
+        if (Number(row.retry_count || 0) >= 5) {
+          skipped++;
+          continue;
+        }
         const nextRetryCount = Number(row.retry_count || 0) + 1;
         if (row.order_id && row.notification_type === 'new_order') {
           const { data: ordRow } = await admin
@@ -2707,7 +3029,7 @@ export function createApiApp(options: ApiAppOptions = {}) {
           }
           try {
             const cfg = await resolveEmailConfig(admin, env);
-            const targetEmail = String(row.recipient_email || cfg.recipientEmail);
+            const targetEmail = cfg.recipientEmail;
             const adminUrl = `${appOrigin}/admin/email-settings`;
             const resSend = await sendEmailMessage(
               cfg,
@@ -2797,6 +3119,9 @@ export function createApiApp(options: ApiAppOptions = {}) {
         return c.json({ error: 'سجل الرسالة غير موجود.' }, 404);
       }
 
+      if (Number(row.retry_count || 0) >= 5) {
+        return c.json({ error: 'تم بلوغ الحد الأقصى لمحاولات إعادة الإرسال.' }, 409);
+      }
       const appOrigin = getAppOrigin(c, env, defaultPort);
       const nextRetryCount = Number(row.retry_count || 0) + 1;
       if (row.order_id && row.notification_type === 'new_order') {
@@ -2831,21 +3156,34 @@ export function createApiApp(options: ApiAppOptions = {}) {
       }
 
       const cfg = await resolveEmailConfig(admin, env);
-      const targetEmail = String(row.recipient_email || cfg.recipientEmail);
+      const targetEmail = cfg.recipientEmail;
       const adminUrl = `${appOrigin}/admin/email-settings`;
-      const result = await sendEmailMessage(
-        cfg,
-        {
-          to: targetEmail,
-          subject: String(row.subject || TEST_EMAIL_SUBJECT),
-          html: buildTestEmailHtml(cfg, adminUrl),
-          text: `${row.subject || TEST_EMAIL_SUBJECT}\n\n${TEST_EMAIL_TEXT}`,
+      let result;
+      try {
+        result = await sendEmailMessage(
+          cfg,
+          {
+            to: targetEmail,
+            subject: TEST_EMAIL_SUBJECT,
+            html: buildTestEmailHtml(cfg, adminUrl),
+            text: `${TEST_EMAIL_SUBJECT}\n\n${TEST_EMAIL_TEXT}`,
           adminUrl,
-          edgeFunctionName: 'retry-failed-email',
-        },
-        env,
-        smtpAdapter
-      );
+            edgeFunctionName: 'retry-failed-email',
+          },
+          env,
+          smtpAdapter
+        );
+      } catch (retryErr) {
+        await admin
+          .from('email_notifications')
+          .update({
+            status: 'failed',
+            retry_count: nextRetryCount,
+            error_message: safePublicError(retryErr, 'فشلت إعادة الإرسال'),
+          })
+          .eq('id', logId);
+        throw retryErr;
+      }
       const sentAt = new Date().toISOString();
       await recordEmailNotification(admin, {
         id: logId,
@@ -2853,7 +3191,7 @@ export function createApiApp(options: ApiAppOptions = {}) {
         orderNumber: String(row.order_number || ''),
         notificationType: String(row.notification_type || 'test_email'),
         recipientEmail: targetEmail,
-        subject: String(row.subject || TEST_EMAIL_SUBJECT),
+        subject: TEST_EMAIL_SUBJECT,
         provider: result.via || cfg.provider,
         status: 'accepted',
         providerMessageId: result.messageId || '',
@@ -2872,13 +3210,12 @@ export function createApiApp(options: ApiAppOptions = {}) {
     try {
       const env = getEnv(c);
       const admin = getSupabaseAdmin(env);
-      const cfg = await resolveEmailConfig(admin, env);
-      const secret = cfg.resendWebhookSecret || env.RESEND_WEBHOOK_SECRET || '';
+      const secret = env.RESEND_WEBHOOK_SECRET || '';
       if (!secret) {
         return c.json({ error: 'Webhook secret not configured.' }, 401);
       }
 
-      const rawBody = await c.req.text();
+      const rawBody = await readLimitedRequestText(c.req.raw, MAX_JSON_BODY_BYTES);
       const svixId = String(c.req.header('svix-id') || '');
       const svixTimestamp = String(c.req.header('svix-timestamp') || '');
       const svixSignature = String(c.req.header('svix-signature') || '');
@@ -2896,9 +3233,23 @@ export function createApiApp(options: ApiAppOptions = {}) {
       }
 
       const parsed = rawBody ? (JSON.parse(rawBody) as Record<string, unknown>) : {};
-      const eventType = String(parsed.type || '');
+      const eventType = String(parsed.type || '').slice(0, 80);
       const eventData = (parsed.data || {}) as Record<string, unknown>;
-      const emailId = String(eventData?.email_id || '').trim();
+      const emailId = String(eventData?.email_id || '').trim().slice(0, 160);
+
+      if (admin && svixId) {
+        const { error: dedupeErr } = await admin.from('webhook_events').insert({
+          provider: 'resend',
+          event_id: svixId.slice(0, 160),
+          event_type: eventType,
+        });
+        if (dedupeErr?.code === '23505') {
+          return c.json({ received: true, duplicate: true });
+        }
+        if (dedupeErr) {
+          return c.json({ error: 'Webhook processing failed' }, 500);
+        }
+      }
 
       if (admin && emailId && eventType) {
         const updateInfo = mapWebhookEventToLogUpdate(eventType, eventData);
@@ -2907,10 +3258,34 @@ export function createApiApp(options: ApiAppOptions = {}) {
         if (updateInfo.errorMessage !== undefined) logPatch.error_message = updateInfo.errorMessage;
         if (updateInfo.deliveredAt) logPatch.delivered_at = updateInfo.deliveredAt;
 
-        await admin
+        let updateQuery = admin
           .from('email_notifications')
           .update(logPatch)
           .eq('provider_message_id', emailId);
+        if (updateInfo.status === 'delivered') {
+          updateQuery = updateQuery.in('status', [
+            'sending',
+            'accepted',
+            'sent',
+            'pending_retry',
+            'failed',
+          ]);
+        } else if (updateInfo.status === 'failed') {
+          updateQuery = updateQuery.in('status', [
+            'sending',
+            'accepted',
+            'sent',
+            'pending_retry',
+          ]);
+        } else if (updateInfo.status === 'accepted') {
+          updateQuery = updateQuery.in('status', ['sending', 'pending_retry']);
+        } else {
+          updateQuery = updateQuery.in('status', ['sending', 'accepted', 'sent']);
+        }
+        const { error: updateErr } = await updateQuery;
+        if (updateErr) {
+          return c.json({ error: 'Webhook processing failed' }, 500);
+        }
 
         if (updateInfo.status === 'delivered') {
           await updateEmailSettingsRuntimeStatus(admin, {

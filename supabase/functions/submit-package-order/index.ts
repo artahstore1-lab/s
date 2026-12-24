@@ -2,7 +2,7 @@
 // Secure server-authoritative package & service order submission (and guest/customer bank receipt upload)
 // Enforces: honeypot, IP & phone DB rate-limit + duplicate guard, catalog-only pricing, pricing_request classification, private ertah-receipts upload.
 
-import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
+import { createClient } from 'https://esm.sh/@supabase/supabase-js@2.119.2';
 import { getCorsHeaders, guardEdgeRequest, safePublicError } from '../_shared/security.ts';
 
 function detectImageMimeFromMagicBytes(bytes: Uint8Array): string | null {
@@ -157,6 +157,35 @@ Deno.serve(async (req) => {
         );
       }
 
+      if (orderId.length > 100 || uploadToken.length > 200) {
+        return new Response(JSON.stringify({ error: 'بيانات رفع الإيصال غير صالحة.' }), {
+          status: 400,
+          headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+        });
+      }
+      for (const [bucket, key, limit] of [
+        ['order_receipt_ip', getClientIp(req), 20],
+        ['order_receipt_order', orderId, 10],
+      ] as const) {
+        const { data: rl, error: rlErr } = await admin.rpc('check_security_rate_limit', {
+          p_bucket: bucket,
+          p_key_hash: await sha256Hex(`${bucket}:${key}`),
+          p_limit: limit,
+          p_window_seconds: 3600,
+        });
+        if (rlErr || !rl) {
+          return new Response(JSON.stringify({ error: 'تعذر التحقق من حد الطلبات حالياً.' }), {
+            status: 503,
+            headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+          });
+        }
+        if (rl.allowed === false) {
+          return new Response(JSON.stringify({ error: 'تم تجاوز حد محاولات رفع الإيصال.' }), {
+            status: 429,
+            headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+          });
+        }
+      }
       const parsedReceipt = parseDataUrl(receiptDataUrl);
 
       const { data: orderRow, error: orderErr } = await admin
@@ -166,26 +195,8 @@ Deno.serve(async (req) => {
         .maybeSingle();
 
       if (orderErr || !orderRow) {
-        return new Response(JSON.stringify({ error: 'الطلب غير موجود.' }), {
-          status: 404,
-          headers: { ...corsHeaders, 'Content-Type': 'application/json' },
-        });
-      }
-      if (orderRow.payment_method !== 'bank_transfer') {
-        return new Response(JSON.stringify({ error: 'طريقة الدفع لهذا الطلب ليست تحويلاً بنكياً.' }), {
-          status: 400,
-          headers: { ...corsHeaders, 'Content-Type': 'application/json' },
-        });
-      }
-      if (orderRow.status === 'cancelled' || orderRow.status === 'rejected') {
-        return new Response(JSON.stringify({ error: 'لا يمكن رفع إيصال لطلب ملغى أو مرفوض.' }), {
-          status: 400,
-          headers: { ...corsHeaders, 'Content-Type': 'application/json' },
-        });
-      }
-      if (orderRow.payment_status === 'paid') {
-        return new Response(JSON.stringify({ error: 'تم سداد وإقفال المدفوعات لهذا الطلب مسبقاً.' }), {
-          status: 400,
+        return new Response(JSON.stringify({ error: 'بيانات رفع الإيصال غير صالحة.' }), {
+          status: 403,
           headers: { ...corsHeaders, 'Content-Type': 'application/json' },
         });
       }
@@ -237,6 +248,26 @@ Deno.serve(async (req) => {
           .eq('used_at', claimedToken.claimIso);
       };
 
+      if (orderRow.payment_method !== 'bank_transfer') {
+        await releaseClaimedToken();
+        return new Response(JSON.stringify({ error: 'طريقة الدفع لهذا الطلب ليست تحويلاً بنكياً.' }), {
+          status: 400,
+          headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+        });
+      }
+      if (
+        orderRow.status === 'cancelled' ||
+        orderRow.status === 'rejected' ||
+        orderRow.status === 'completed' ||
+        orderRow.payment_status === 'paid'
+      ) {
+        await releaseClaimedToken();
+        return new Response(JSON.stringify({ error: 'لا يمكن رفع إيصال لهذا الطلب في حالته الحالية.' }), {
+          status: 400,
+          headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+        });
+      }
+
       const ext =
         parsedReceipt.mime === 'image/png'
           ? 'png'
@@ -276,15 +307,18 @@ Deno.serve(async (req) => {
             : orderRow.deposit_status || 'not_required',
         })
         .eq('id', orderId)
+        .eq('status', orderRow.status)
+        .eq('payment_status', orderRow.payment_status)
+        .eq('updated_at', orderRow.updated_at)
         .select('*')
-        .single();
+        .maybeSingle();
 
       if (updErr || !updatedOrder) {
         await admin.storage.from('ertah-receipts').remove([storagePath]).catch(() => undefined);
         await releaseClaimedToken();
         return new Response(
-          JSON.stringify({ error: 'تعذر تحديث بيانات الإيصال للطلب.' }),
-          { status: 400, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
+          JSON.stringify({ error: 'تغيّرت حالة الطلب أثناء الرفع. حدّث الصفحة وحاول مرة أخرى.' }),
+          { status: 409, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
         );
       }
 
@@ -300,8 +334,9 @@ Deno.serve(async (req) => {
 
       const { data: existingOpenPay, error: openPayErr } = await admin
         .from('payments')
-        .select('id, status')
+        .select('id, status, receipt_path')
         .eq('package_order_id', orderId)
+        .eq('payment_kind', targetKind)
         .in('status', ['unpaid', 'pending_verification'])
         .order('created_at', { ascending: false })
         .limit(1)
@@ -318,7 +353,8 @@ Deno.serve(async (req) => {
             payment_status: orderRow.payment_status,
             deposit_status: orderRow.deposit_status,
           })
-          .eq('id', orderId);
+          .eq('id', orderId)
+          .eq('receipt_path', storagePath);
         await admin.storage.from('ertah-receipts').remove([storagePath]).catch(() => undefined);
         await releaseClaimedToken();
         return new Response(
@@ -338,7 +374,8 @@ Deno.serve(async (req) => {
             transfer_ref: transferRef,
             review_notes: '',
           })
-          .eq('id', existingOpenPay.id);
+          .eq('id', existingOpenPay.id)
+          .in('status', ['unpaid', 'pending_verification']);
         if (payUpdErr) {
           await admin
             .from('package_orders')
@@ -360,7 +397,7 @@ Deno.serve(async (req) => {
         }
       } else {
         const { error: payInsErr } = await admin.from('payments').insert({
-          id: `pay-${Date.now()}-${Math.floor(1000 + Math.random() * 9000)}`,
+          id: `pay-${crypto.randomUUID()}`,
           booking_id: null,
           package_order_id: orderId,
           user_id: orderRow.user_id || null,
@@ -395,6 +432,10 @@ Deno.serve(async (req) => {
         }
       }
 
+      const oldReceiptPath = String(orderRow.receipt_path || '');
+      if (oldReceiptPath && oldReceiptPath !== storagePath) {
+        await admin.storage.from('ertah-receipts').remove([oldReceiptPath]).catch(() => undefined);
+      }
       return new Response(
         JSON.stringify({ ok: true, receiptPath: storagePath, order: updatedOrder }),
         { status: 200, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
@@ -424,7 +465,14 @@ Deno.serve(async (req) => {
     const paymentMethod = String(body.paymentMethod || '').trim();
     const notes = String(body.notes || '').trim().slice(0, 2000);
     const packageId = String(body.packageId || '').trim().slice(0, 80);
-    const packageQuantity = Math.max(1, Math.min(20, Math.floor(Number(body.packageQuantity || 1))));
+    const rawPackageQuantity = Number(body.packageQuantity ?? 1);
+    if (!Number.isFinite(rawPackageQuantity) || rawPackageQuantity < 1 || rawPackageQuantity > 20) {
+      return new Response(JSON.stringify({ error: 'كمية الباقة غير صحيحة.' }), {
+        status: 400,
+        headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+      });
+    }
+    const packageQuantity = Math.floor(rawPackageQuantity);
     const rawServices = Array.isArray(body.services) ? body.services.slice(0, 30) : [];
     const bankName = String(body.bankName || '').trim().slice(0, 120);
     const accountHolder = String(body.accountHolder || '').trim().slice(0, 120);
@@ -465,12 +513,25 @@ Deno.serve(async (req) => {
           headers: { ...corsHeaders, 'Content-Type': 'application/json' },
         });
       }
+      const parsedDate = new Date(`${eventDate}T00:00:00Z`);
+      if (Number.isNaN(parsedDate.getTime()) || parsedDate.toISOString().slice(0, 10) !== eventDate) {
+        return new Response(JSON.stringify({ error: 'تاريخ المناسبة غير صحيح.' }), {
+          status: 400,
+          headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+        });
+      }
       if (eventDate < todayIso) {
         return new Response(
           JSON.stringify({ error: 'لا يمكن اختيار تاريخ سابق لتاريخ اليوم.' }),
           { status: 400, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
         );
       }
+    }
+    if (eventTime && !/^([01]\d|2[0-3]):[0-5]\d$/.test(eventTime)) {
+      return new Response(JSON.stringify({ error: 'صيغة وقت المناسبة غير صحيحة.' }), {
+        status: 400,
+        headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+      });
     }
     if (paymentMethod !== 'cash' && paymentMethod !== 'bank_transfer') {
       return new Response(
@@ -519,6 +580,7 @@ Deno.serve(async (req) => {
     let chosenPkgName = '';
     let chosenPkgPrice: number | null = null;
     let chosenPkgFeatures: string[] = [];
+    let chosenPkgItems: Array<Record<string, unknown>> = [];
     let hasUnpricedItems = false;
     let totalSum = 0;
 
@@ -535,7 +597,7 @@ Deno.serve(async (req) => {
 
     if (packageId) {
       const pkgRow = (dbPackages || []).find((p) => p.id === packageId);
-      if (!pkgRow || pkgRow.is_visible === false) {
+      if (!pkgRow || pkgRow.is_visible === false || pkgRow.is_active === false) {
         return new Response(JSON.stringify({ error: 'الباقة المختارة غير موجودة أو غير متاحة.' }), {
           status: 400,
           headers: { ...corsHeaders, 'Content-Type': 'application/json' },
@@ -548,12 +610,61 @@ Deno.serve(async (req) => {
         );
       }
       chosenPkgName = pkgRow.name;
-      const numericPkgPrice =
-        pkgRow.price === null || pkgRow.price === undefined ? null : Number(pkgRow.price);
-      chosenPkgPrice =
-        numericPkgPrice !== null && Number.isFinite(numericPkgPrice) && numericPkgPrice > 0
-          ? numericPkgPrice
-          : null;
+      const discountPercent = Math.min(
+        90,
+        Math.max(0, Number(pkgRow.bundle_discount_percent) || 0)
+      );
+      const bundleLinks = (dbPkgServices || []).filter((ps) => ps.package_id === packageId);
+      chosenPkgItems = bundleLinks.map((ps) => {
+        const svc = (dbServices || []).find((item) => item.id === ps.service_id);
+        const quantity = Math.max(1, Math.floor(Number(ps.quantity || 1)));
+        const standalone =
+          svc?.is_active === false || svc?.price === null || svc?.price === undefined
+            ? null
+            : roundMoney(Number(svc.price));
+        const bundleUnit =
+          ps.bundle_unit_price !== null && ps.bundle_unit_price !== undefined
+            ? roundMoney(Number(ps.bundle_unit_price))
+            : standalone !== null
+              ? roundMoney(standalone * (1 - discountPercent / 100))
+              : null;
+        return {
+          serviceId: ps.service_id,
+          name: svc?.name || ps.service_id,
+          quantity,
+          standaloneUnitPrice: standalone,
+          bundleUnitPrice: bundleUnit,
+          standaloneLineTotal: standalone === null ? null : roundMoney(standalone * quantity),
+          bundleLineTotal: bundleUnit === null ? null : roundMoney(bundleUnit * quantity),
+          savings:
+            standalone === null || bundleUnit === null
+              ? null
+              : roundMoney((standalone - bundleUnit) * quantity),
+          note: ps.note || '',
+        };
+      });
+      const bundlePriced =
+        chosenPkgItems.length > 0 &&
+        chosenPkgItems.every(
+          (line) => line.standaloneLineTotal !== null && line.bundleLineTotal !== null
+        );
+      const bundleDiscounted =
+        bundlePriced &&
+        chosenPkgItems.every(
+          (line) =>
+            Number(line.bundleUnitPrice) < Number(line.standaloneUnitPrice)
+        );
+      if (bundlePriced && !bundleDiscounted) {
+        return new Response(
+          JSON.stringify({ error: 'هذه الباقة غير مهيأة بسعر مخفض صحيح حالياً.' }),
+          { status: 409, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
+        );
+      }
+      chosenPkgPrice = bundlePriced
+        ? roundMoney(
+            chosenPkgItems.reduce((sum, line) => sum + Number(line.bundleLineTotal || 0), 0)
+          )
+        : null;
 
       const linkedNames = (dbPkgServices || [])
         .filter((ps) => ps.package_id === packageId)
@@ -596,11 +707,27 @@ Deno.serve(async (req) => {
       unitPrice: number | null;
       lineTotal: number | null;
     }> = [];
+    const mergedServices = new Map<string, number>();
     for (const item of rawServices) {
-      const sId = String(item?.id || '').trim();
+      const sId = String(item?.id || '').trim().slice(0, 80);
       if (!sId) continue;
+      const rawQty = Number(item?.quantity ?? 1);
+      if (!Number.isFinite(rawQty) || rawQty < 1 || rawQty > 100) {
+        return new Response(JSON.stringify({ error: 'كمية إحدى الخدمات غير صحيحة.' }), {
+          status: 400,
+          headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+        });
+      }
+      mergedServices.set(sId, (mergedServices.get(sId) || 0) + Math.floor(rawQty));
+    }
+    for (const [sId, mergedQty] of mergedServices) {
       const svcRow = (dbServices || []).find((s) => s.id === sId);
-      if (!svcRow) continue;
+      if (!svcRow || svcRow.is_active === false) {
+        return new Response(JSON.stringify({ error: 'إحدى الخدمات المختارة غير متاحة.' }), {
+          status: 400,
+          headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+        });
+      }
       if (Array.isArray(svcRow.cities) && svcRow.cities.length > 0 && !svcRow.cities.includes(city)) {
         return new Response(
           JSON.stringify({ error: `الخدمة "${svcRow.name}" غير متوفرة في المدينة المختارة.` }),
@@ -609,7 +736,13 @@ Deno.serve(async (req) => {
       }
 
       const maxQty = svcRow.allow_quantity ? Math.max(1, Number(svcRow.max_quantity || 20)) : 1;
-      const qty = Math.max(1, Math.min(maxQty, Math.floor(Number(item?.quantity || 1))));
+      if (mergedQty > maxQty) {
+        return new Response(
+          JSON.stringify({ error: `الكمية القصوى لخدمة "${svcRow.name}" هي ${maxQty}.` }),
+          { status: 400, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
+        );
+      }
+      const qty = mergedQty;
       const numericUnit =
         svcRow.price === null || svcRow.price === undefined ? null : Number(svcRow.price);
       const unitPrice =
@@ -771,15 +904,43 @@ Deno.serve(async (req) => {
       );
     }
 
+    let slotReserved = false;
+    if (requiresSchedule && eventDate && eventTime) {
+      const { error: reserveErr } = await admin.rpc('reserve_package_order_slot', {
+        p_city: city,
+        p_event_date: eventDate,
+        p_event_time: eventTime,
+        p_order_id: '',
+      });
+      if (reserveErr) {
+        return new Response(
+          JSON.stringify({ error: safePublicError(reserveErr, 'هذا الموعد غير متاح.') }),
+          { status: 409, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
+        );
+      }
+      slotReserved = true;
+    }
+    const releaseSlot = async () => {
+      if (!slotReserved) return;
+      slotReserved = false;
+      await admin.rpc('release_package_order_slot', {
+        p_city: city,
+        p_event_date: eventDate,
+        p_event_time: eventTime,
+      });
+    };
+
     const orderKind = hasUnpricedItems ? 'pricing_request' : 'priced_order';
     const now = new Date();
     const yymmdd = `${String(now.getFullYear()).slice(2)}${String(now.getMonth() + 1).padStart(
       2,
       '0'
     )}${String(now.getDate()).padStart(2, '0')}`;
-    const rand4 = Math.floor(1000 + Math.random() * 9000);
-    const orderId = `ord-${Date.now()}-${rand4}`;
-    const orderNumber = `ERT-ORD-${yymmdd}-${rand4}`;
+    const randomSuffix = Array.from(crypto.getRandomValues(new Uint8Array(16)))
+      .map((b) => b.toString(16).padStart(2, '0'))
+      .join('');
+    const orderId = `ord-${randomSuffix}`;
+    const orderNumber = `ERT-ORD-${yymmdd}-${randomSuffix.slice(0, 8).toUpperCase()}`;
 
     let uploadedReceiptPath = '';
     if (parsedReceipt) {
@@ -797,6 +958,7 @@ Deno.serve(async (req) => {
           upsert: false,
         });
       if (uploadErr) {
+        await releaseSlot();
         return new Response(
           JSON.stringify({ error: `تعذر رفع صورة إيصال التحويل.` }),
           { status: 400, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
@@ -843,6 +1005,7 @@ Deno.serve(async (req) => {
         package_price: chosenPkgPrice,
         package_quantity: packageQuantity,
         package_features: chosenPkgFeatures,
+        package_items: chosenPkgItems,
         services_items: serviceLines,
         total_amount: totalAmount > 0 ? totalAmount : hasUnpricedItems ? null : 0,
         deposit_required: depositRequired,
@@ -870,6 +1033,7 @@ Deno.serve(async (req) => {
       if (uploadedReceiptPath) {
         await admin.storage.from('ertah-receipts').remove([uploadedReceiptPath]).catch(() => undefined);
       }
+      await releaseSlot();
       return new Response(
         JSON.stringify({ error: 'تعذر حفظ الطلب. تحقق من البيانات وحاول مرة أخرى.' }),
         { status: 400, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
@@ -883,7 +1047,7 @@ Deno.serve(async (req) => {
       const ledgerKind = depositRequired > 0 ? 'deposit' : 'full';
       const ledgerAmount = depositRequired > 0 ? depositRequired : totalAmount;
       const { error: payInsErr } = await admin.from('payments').insert({
-        id: `pay-${Date.now()}-${rand4}`,
+        id: `pay-${crypto.randomUUID()}`,
         booking_id: null,
         package_order_id: orderId,
         user_id: callerUid,
@@ -902,6 +1066,7 @@ Deno.serve(async (req) => {
         if (uploadedReceiptPath) {
           await admin.storage.from('ertah-receipts').remove([uploadedReceiptPath]).catch(() => undefined);
         }
+        await releaseSlot();
         return new Response(
           JSON.stringify({ error: `تعذر حفظ سجل الدفع للطلب.` }),
           { status: 500, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
@@ -935,7 +1100,7 @@ Deno.serve(async (req) => {
         const tokenHash = await sha256Hex(receiptUploadToken);
         const expiresAt = new Date(Date.now() + 48 * 60 * 60 * 1000).toISOString();
         const { error: tokInsErr } = await admin.from('package_order_tokens').insert({
-          id: `pot-${Date.now()}-${rand4}`,
+          id: `pot-${crypto.randomUUID()}`,
           order_id: orderId,
           token_hash: tokenHash,
           expires_at: expiresAt,
@@ -943,6 +1108,7 @@ Deno.serve(async (req) => {
         if (tokInsErr) {
           await admin.from('payments').delete().eq('package_order_id', orderId);
           await admin.from('package_orders').delete().eq('id', orderId);
+          await releaseSlot();
           return new Response(
             JSON.stringify({ error: `تعذر إصدار رمز رفع الإيصال للطلب.` }),
             { status: 500, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
@@ -976,7 +1142,6 @@ Deno.serve(async (req) => {
         },
         body: JSON.stringify({
           orderId,
-          adminOrderUrl: String(body.adminOrderUrl || ''),
         }),
       });
       const fnJson = await fnResp.json().catch(() => ({}));

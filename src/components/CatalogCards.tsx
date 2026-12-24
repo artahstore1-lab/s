@@ -2,7 +2,7 @@ import React, { useMemo, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { ArrowLeft, Check, Clock, Crown, MapPin, MessageCircle, ShoppingBag, Sparkles } from 'lucide-react';
 import { useApp } from '../context/AppContext';
-import { buildWhatsappLink, formatPrice } from '../lib/storeApi';
+import { buildWhatsappLink, formatPrice, getPackageBundlePricing } from '../lib/storeApi';
 import { CITY_LABELS, PRICING_TYPE_LABELS, type PackageItem, type ServiceItem } from '../types/ertah';
 import { ServiceVisual } from './ServiceVisual';
 
@@ -65,8 +65,10 @@ export const PackageCard: React.FC<{ pkg: PackageItem; showcase?: boolean }> = (
     return Array.from(new Set([...linked, ...(pkg.features || []).filter(Boolean)]));
   }, [packageServices, services, pkg.id, pkg.features]);
 
-  const hasPrice = pkg.price !== null && pkg.price !== undefined && pkg.price > 0;
-  const canBook = pkg.isActive && hasPrice;
+  const pricing = getPackageBundlePricing(pkg, packageServices, services);
+  const bundlePrice = pricing.bundleTotal;
+  const hasPrice = pricing.isPriced && bundlePrice !== null && bundlePrice > 0;
+  const canBook = pkg.isActive && hasPrice && pricing.isDiscounted;
 
   const isVip = pkg.tier === 'vip';
   const isGold = pkg.tier === 'gold';
@@ -83,14 +85,14 @@ export const PackageCard: React.FC<{ pkg: PackageItem; showcase?: boolean }> = (
   );
 
   const handleBookNow = () => {
-    if (!canBook || pkg.price === null) return;
+    if (!canBook || bundlePrice === null) return;
     addToCart({
       key: `package_${pkg.id}`,
       itemType: 'package',
       refId: pkg.id,
       name: pkg.name,
       quantity: 1,
-      unitPrice: pkg.price,
+      unitPrice: bundlePrice,
       allowQuantity: false,
       imageUrl: pkg.imageUrl,
     });
@@ -161,12 +163,18 @@ export const PackageCard: React.FC<{ pkg: PackageItem; showcase?: boolean }> = (
           <div className="pt-1 space-y-1">
             {hasPrice ? (
               <div className="inline-flex items-baseline gap-1.5 text-base font-extrabold text-[#4C2C7A] tabular-nums">
-                <span>{formatPrice(pkg.price)}</span>
+                <span>{formatPrice(bundlePrice)}</span>
               </div>
             ) : (
               <p className="text-xs font-bold text-[#6E5C8A]">تواصل معنا لمعرفة التفاصيل</p>
             )}
 
+            {pricing.isDiscounted && pricing.standaloneTotal !== null && (
+              <p className="text-[11px] text-emerald-700 font-bold">
+                بدلاً من {formatPrice(pricing.standaloneTotal)} · وفّري{' '}
+                {formatPrice(pricing.savings)}
+              </p>
+            )}
             <p className="text-[11px] text-[#5A4875]">
               {includedItems.length > 0
                 ? `${includedItems.length} خدمات مشمولة${pkg.duration ? ` · ${pkg.duration}` : ''}`
@@ -191,7 +199,7 @@ export const PackageCard: React.FC<{ pkg: PackageItem; showcase?: boolean }> = (
             <span>عرض تفاصيل الباقة</span>
           </Link>
 
-          {canBook && pkg.price !== null && (
+          {canBook && bundlePrice !== null && (
             <button
               type="button"
               onClick={handleBookNow}
@@ -310,7 +318,7 @@ export const PackageCard: React.FC<{ pkg: PackageItem; showcase?: boolean }> = (
             <div className="flex items-baseline justify-between">
               <span className="text-xs text-[#5A4875]">سعر الباقة</span>
               <span className="text-xl font-extrabold text-[#2B1D42] tabular-nums">
-                {formatPrice(pkg.price)}
+                {formatPrice(bundlePrice)}
               </span>
             </div>
           ) : (
@@ -318,6 +326,12 @@ export const PackageCard: React.FC<{ pkg: PackageItem; showcase?: boolean }> = (
               <span className="text-xs text-[#5A4875]">السعر</span>
               <span className="text-sm font-bold text-[#4C2C7A]">تواصل معنا لمعرفة التفاصيل</span>
             </div>
+          )}
+          {pricing.isDiscounted && pricing.standaloneTotal !== null && (
+            <p className="text-xs text-emerald-700 font-bold mt-1">
+              مجموع الخدمات منفردة {formatPrice(pricing.standaloneTotal)} · توفيرك{' '}
+              {formatPrice(pricing.savings)} ({pricing.savingsPercent}٪)
+            </p>
           )}
         </div>
 
@@ -337,7 +351,7 @@ export const PackageCard: React.FC<{ pkg: PackageItem; showcase?: boolean }> = (
             <span>عرض تفاصيل الباقة</span>
           </Link>
 
-          {canBook && pkg.price !== null ? (
+          {canBook && bundlePrice !== null ? (
             <>
               <button
                 type="button"
@@ -348,7 +362,7 @@ export const PackageCard: React.FC<{ pkg: PackageItem; showcase?: boolean }> = (
                     refId: pkg.id,
                     name: pkg.name,
                     quantity: 1,
-                    unitPrice: pkg.price!,
+                    unitPrice: bundlePrice,
                     allowQuantity: false,
                     imageUrl: pkg.imageUrl,
                   })

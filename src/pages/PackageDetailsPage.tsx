@@ -14,7 +14,7 @@ import {
 } from 'lucide-react';
 import { ServiceVisual } from '../components/ServiceVisual';
 import { useApp } from '../context/AppContext';
-import { buildWhatsappLink, formatPrice } from '../lib/storeApi';
+import { buildWhatsappLink, formatPrice, getPackageBundlePricing } from '../lib/storeApi';
 import { CITY_LABELS } from '../types/ertah';
 
 export const PackageDetailsPage: React.FC = () => {
@@ -50,8 +50,10 @@ export const PackageDetailsPage: React.FC = () => {
     );
   }
 
-  const hasPrice = pkg.price !== null && pkg.price !== undefined && pkg.price > 0;
-  const canBook = pkg.isActive && hasPrice;
+  const pricing = getPackageBundlePricing(pkg, packageServices, services);
+  const bundlePrice = pricing.bundleTotal;
+  const hasPrice = pricing.isPriced && bundlePrice !== null && bundlePrice > 0;
+  const canBook = pkg.isActive && hasPrice && pricing.isDiscounted;
 
   const combinedFeatures = Array.from(
     new Set([
@@ -75,14 +77,14 @@ export const PackageDetailsPage: React.FC = () => {
   );
 
   const handleBookNow = () => {
-    if (!canBook || pkg.price === null) return;
+    if (!canBook || bundlePrice === null) return;
     addToCart({
       key: `package_${pkg.id}`,
       itemType: 'package',
       refId: pkg.id,
       name: pkg.name,
       quantity: 1,
-      unitPrice: pkg.price,
+      unitPrice: bundlePrice,
       allowQuantity: false,
       imageUrl: pkg.imageUrl,
     });
@@ -197,6 +199,19 @@ export const PackageDetailsPage: React.FC = () => {
                     <p className="text-[11px] text-[#6E6282] mt-0.5 line-clamp-1">
                       {ps.note || svc!.description}
                     </p>
+                    {(() => {
+                      const line = pricing.lines.find((item) => item.serviceId === svc!.id);
+                      return line?.standaloneUnitPrice && line.bundleUnitPrice !== null ? (
+                        <p className="text-[11px] mt-1 tabular-nums">
+                          <span className="line-through text-[#6E6282]">
+                            {formatPrice(line.standaloneUnitPrice)}
+                          </span>{' '}
+                          <strong className="text-emerald-700">
+                            داخل الباقة {formatPrice(line.bundleUnitPrice)}
+                          </strong>
+                        </p>
+                      ) : null;
+                    })()}
                   </Link>
                 ))}
               </div>
@@ -227,13 +242,19 @@ export const PackageDetailsPage: React.FC = () => {
               <div className="flex items-baseline justify-between">
                 <span className="text-sm text-[#5A4E6E]">السعر المعتمد للباقة</span>
                 <span className="text-2xl font-extrabold text-[#1E162B] tabular-nums">
-                  {formatPrice(pkg.price)}
+                  {formatPrice(bundlePrice)}
                 </span>
               </div>
             ) : (
               <div className="rounded-xl bg-[#FAF6EC] border border-[#C49A45]/40 p-4 text-sm text-[#5A4E6E]">
                 <strong className="text-[#2B1D42]">السعر والتفاصيل:</strong> تواصل معنا لمعرفة التفاصيل أو قدِّم طلبك عبر النموذج التالي ليتم التواصل معك وتأكيد الترتيبات.
               </div>
+            )}
+            {pricing.isDiscounted && pricing.standaloneTotal !== null && (
+              <p className="text-sm text-emerald-700 font-bold">
+                مجموع الخدمات منفردة {formatPrice(pricing.standaloneTotal)} · توفيرك{' '}
+                {formatPrice(pricing.savings)} ({pricing.savingsPercent}٪)
+              </p>
             )}
 
             <div className="flex flex-wrap gap-3">
@@ -245,7 +266,7 @@ export const PackageDetailsPage: React.FC = () => {
                 <ArrowLeft className="w-4 h-4" />
               </Link>
 
-              {canBook && pkg.price !== null && (
+              {canBook && bundlePrice !== null && (
                 <>
                   <button
                     type="button"
@@ -263,7 +284,7 @@ export const PackageDetailsPage: React.FC = () => {
                         refId: pkg.id,
                         name: pkg.name,
                         quantity: 1,
-                        unitPrice: pkg.price!,
+                        unitPrice: bundlePrice,
                         allowQuantity: false,
                         imageUrl: pkg.imageUrl,
                       })

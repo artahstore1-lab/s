@@ -2,7 +2,7 @@
 // Sends automated Resend notification to configured recipient (default: artah.store1@gmail.com)
 // Secrets MUST be set via `supabase secrets set`: RESEND_API_KEY, RESEND_FROM_EMAIL, RESEND_FROM_NAME, ADMIN_NOTIFICATION_EMAIL
 
-import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
+import { createClient } from 'https://esm.sh/@supabase/supabase-js@2.119.2';
 import { getCorsHeaders, guardEdgeRequest, safePublicError } from '../_shared/security.ts';
 
 const ROOT_ADMIN_EMAIL = 'artah.store1@gmail.com';
@@ -19,10 +19,11 @@ function escapeHtml(value: unknown): string {
 }
 
 function formatFrom(email: string, name: string): string {
-  const cleanEmail = email.trim();
-  if (!cleanEmail) return '';
-  if (cleanEmail.includes('<') && cleanEmail.includes('>')) return cleanEmail;
-  const cleanName = name.replace(/[<>"]/g, '').trim() || 'متجر ارتاح ERTAH';
+  const raw = email.trim();
+  const match = raw.match(/<([^>]+)>/);
+  const cleanEmail = (match ? match[1] : raw).trim().toLowerCase();
+  if (!/^[^@\s<>]+@[^@\s<>]+\.[^@\s<>]+$/.test(cleanEmail)) return '';
+  const cleanName = name.replace(/[\r\n<>"]/g, '').trim().slice(0, 80) || 'متجر ارتاح ERTAH';
   return `${cleanName} <${cleanEmail}>`;
 }
 
@@ -218,10 +219,6 @@ Deno.serve(async (req: Request) => {
       if (dbOrder) {
         order = normalizeOrderFromDbOrBody(dbOrder as Record<string, unknown>);
       }
-    } else if (body?.order) {
-      order = normalizeOrderFromDbOrBody(body.order as Record<string, unknown>);
-    } else if (body?.orderNumber) {
-      order = normalizeOrderFromDbOrBody(body as Record<string, unknown>);
     }
 
     if (!order || !order.orderNumber) {
@@ -231,7 +228,7 @@ Deno.serve(async (req: Request) => {
       );
     }
 
-    const recipientEmail = String(body?.recipientEmail || defaultRecipient).trim();
+    const recipientEmail = defaultRecipient.trim();
 
     if (!notificationsEnabled || !newOrderPref) {
       if (order.id) {
@@ -240,7 +237,7 @@ Deno.serve(async (req: Request) => {
           .update({ email_status: 'disabled', email_error: '' })
           .eq('id', order.id);
         await sb.from('email_notifications').insert({
-          id: `eml-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          id: `eml-${crypto.randomUUID()}`,
           order_id: order.id,
           order_number: order.orderNumber,
           notification_type: 'new_order',
@@ -264,7 +261,7 @@ Deno.serve(async (req: Request) => {
       typeof body?.retryLogId === 'string' && body.retryLogId.trim() ? body.retryLogId.trim() : '';
 
     // Idempotency guard against duplicate order notifications (unless using pre-claimed slot)
-    let logId = claimedLogId || retryLogId || `eml-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    let logId = claimedLogId || retryLogId || `eml-${crypto.randomUUID()}`;
 
     if (claimedLogId && order.id) {
       const { data: claimedRow, error: claimedErr } = await sb
@@ -336,7 +333,7 @@ Deno.serve(async (req: Request) => {
         }
       }
 
-      const senderCheck = formatFrom(String(body?.senderEmail || rawFromEmail), rawFromName);
+      const senderCheck = formatFrom(rawFromEmail, rawFromName);
       if (!resendApiKey || !senderCheck) {
         const cfgErr = !resendApiKey
           ? 'RESEND_API_KEY secret is not configured in Supabase Edge Function Secrets.'
@@ -362,6 +359,7 @@ Deno.serve(async (req: Request) => {
         subject: SUBJECT,
         provider: 'resend-edge',
         status: 'sending',
+        idempotency_key: order.id ? `new_order:${order.id}` : null,
       });
       if (lockErr) {
         if (lockErr.code === '23505') {
@@ -382,7 +380,7 @@ Deno.serve(async (req: Request) => {
       }
     }
 
-    const senderEmail = formatFrom(String(body?.senderEmail || rawFromEmail), rawFromName);
+    const senderEmail = formatFrom(rawFromEmail, rawFromName);
     if (!resendApiKey || !senderEmail) {
       const cfgErr = !resendApiKey
         ? 'RESEND_API_KEY secret is not configured in Supabase Edge Function Secrets.'
@@ -408,12 +406,18 @@ Deno.serve(async (req: Request) => {
       order.paymentMethod === 'bank_transfer' ? 'التحويل البنكي' : 'الدفع النقدي (كاش)';
     const kindLabel =
       order.orderKind === 'pricing_request' ? 'طلب تسعير ومراجعة' : 'طلب باقة/خدمات مسعرة';
-    const adminOrderUrl = String(body?.adminOrderUrl || '#');
+    const appUrlRaw = (Deno.env.get('APP_URL') || '').trim();
+    let adminOrderUrl = '#';
+    try {
+      const appUrl = new URL(appUrlRaw);
+      if (appUrl.protocol === 'https:' || appUrl.hostname === 'localhost') {
+        adminOrderUrl = `${appUrl.origin}/admin/orders?order=${encodeURIComponent(order.orderNumber)}`;
+      }
+    } catch {
+      adminOrderUrl = '#';
+    }
 
-    const html =
-      typeof body?.html === 'string' && body.html
-        ? body.html
-        : `
+    const html = `
       <div dir="rtl" style="font-family:'Tajawal','IBM Plex Sans Arabic',Arial,sans-serif;background:#F7F2FC;padding:24px;color:#1E162B;">
         <div style="max-width:620px;margin:0 auto;background:#ffffff;border-radius:18px;border:1px solid #E5D7F4;overflow:hidden;">
           <div style="background:linear-gradient(135deg,#5B3A8C,#6D4C9E);padding:20px 24px;color:#ffffff;">
@@ -484,15 +488,17 @@ Deno.serve(async (req: Request) => {
       subject: SUBJECT,
       html,
     };
-    if (replyTo && replyTo.includes('@')) resendPayload.reply_to = replyTo;
+    if (/^[^@\s<>]+@[^@\s<>]+\.[^@\s<>]+$/.test(replyTo)) resendPayload.reply_to = replyTo;
 
     const resendResp = await fetch('https://api.resend.com/emails', {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
         Authorization: `Bearer ${resendApiKey}`,
+        'Idempotency-Key': logId,
       },
       body: JSON.stringify(resendPayload),
+      signal: AbortSignal.timeout(20000),
     });
 
     const resendData = await resendResp.json().catch(() => ({}));
