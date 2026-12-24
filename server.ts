@@ -3,6 +3,7 @@ import express, { type Request, type Response } from 'express';
 import path from 'path';
 import { createApiApp } from './server/apiApp';
 import { nodeSmtpAdapter } from './server/nodeSmtp';
+import { MAX_API_BODY_BYTES, pageSecurityHeaders } from './server/security';
 
 const PORT = Number(process.env.PORT) || 3000;
 
@@ -11,8 +12,14 @@ async function readNodeRequestBody(req: Request): Promise<Uint8Array | undefined
     return undefined;
   }
   const chunks: Buffer[] = [];
+  let total = 0;
   for await (const chunk of req) {
-    chunks.push(typeof chunk === 'string' ? Buffer.from(chunk) : chunk);
+    const buffer = typeof chunk === 'string' ? Buffer.from(chunk) : chunk;
+    total += buffer.byteLength;
+    if (total > MAX_API_BODY_BYTES) {
+      throw new Error('request body too large');
+    }
+    chunks.push(buffer);
   }
   if (chunks.length === 0) return undefined;
   return new Uint8Array(Buffer.concat(chunks));
@@ -20,6 +27,13 @@ async function readNodeRequestBody(req: Request): Promise<Uint8Array | undefined
 
 async function startServer() {
   const app = express();
+  app.disable('x-powered-by');
+  app.use((_req, res, next) => {
+    for (const [name, value] of Object.entries(pageSecurityHeaders())) {
+      res.setHeader(name, value);
+    }
+    next();
+  });
   const apiApp = createApiApp({ smtpAdapter: nodeSmtpAdapter, defaultPort: PORT });
 
   // Bridge all /api/* requests to the shared Web-Standard Hono router (identical logic to Cloudflare Workers)
@@ -39,6 +53,7 @@ async function startServer() {
         }
       }
 
+      headers.set('x-ertah-client-ip', req.socket.remoteAddress || 'unknown');
       const bodyBytes = await readNodeRequestBody(req);
       const webRequest = new Request(url, {
         method: req.method,
@@ -56,9 +71,9 @@ async function startServer() {
 
       const responseBuffer = Buffer.from(await webResponse.arrayBuffer());
       res.send(responseBuffer);
-    } catch (err) {
+    } catch {
       res.status(500).json({
-        error: err instanceof Error ? err.message : 'Internal server error',
+        error: 'حدث خطأ داخلي. حاول مرة أخرى لاحقاً.',
       });
     }
   });

@@ -9,6 +9,7 @@ import {
   adminSaveService,
   formatPrice,
   generateId,
+  getPackageBundlePricing,
   uploadCatalogMedia,
 } from '../../lib/storeApi';
 import {
@@ -27,6 +28,7 @@ interface DraftPackageService {
   id: string;
   serviceId: string;
   quantity: number;
+  bundleUnitPrice: number | null;
   note: string;
 }
 
@@ -69,6 +71,7 @@ export const AdminPackagesPage: React.FC = () => {
           id: ps.id,
           serviceId: ps.serviceId,
           quantity: ps.quantity || 1,
+          bundleUnitPrice: ps.bundleUnitPrice ?? null,
           note: ps.note || '',
         }));
       setLinkedServices(existingLinks);
@@ -82,6 +85,7 @@ export const AdminPackagesPage: React.FC = () => {
         description: '',
         tier: 'custom',
         price: null,
+        bundleDiscountPercent: 15,
         isActive: false,
         isVisible: true,
         isMostPopular: false,
@@ -115,16 +119,37 @@ export const AdminPackagesPage: React.FC = () => {
 
   const handleAddServiceLink = () => {
     if (!selectedServiceToAdd) return;
+    if (linkedServices.some((link) => link.serviceId === selectedServiceToAdd)) {
+      showToast('هذه الخدمة موجودة في الباقة أصلاً؛ عدّلي كميتها بدل تكرارها.');
+      return;
+    }
     setLinkedServices((prev) => [
       ...prev,
       {
         id: generateId('ps'),
         serviceId: selectedServiceToAdd,
         quantity: 1,
+        bundleUnitPrice: null,
         note: '',
       },
     ]);
   };
+
+  const draftPricing = editing
+    ? getPackageBundlePricing(
+        editing,
+        linkedServices.map((link, idx) => ({
+          id: link.id,
+          packageId: editing.id,
+          serviceId: link.serviceId,
+          quantity: link.quantity,
+          bundleUnitPrice: link.bundleUnitPrice,
+          note: link.note,
+          sortOrder: idx + 1,
+        })),
+        services
+      )
+    : null;
 
   const moveServiceLink = (idx: number, dir: -1 | 1) => {
     const target = idx + dir;
@@ -166,6 +191,20 @@ export const AdminPackagesPage: React.FC = () => {
         return;
       }
     }
+    if (editing.isActive) {
+      if (linkedServices.length === 0) {
+        showToast('لا يمكن تفعيل باقة بلا خدمات.');
+        return;
+      }
+      if (!draftPricing?.isPriced) {
+        showToast('كل خدمة في الباقة المفعلة يجب أن يكون لها سعر منفرد.');
+        return;
+      }
+      if (!draftPricing.isDiscounted) {
+        showToast('سعر كل خدمة داخل الباقة يجب أن يكون أرخص من سعرها منفردة.');
+        return;
+      }
+    }
     setSaving(true);
     try {
       const features = featuresText
@@ -183,7 +222,7 @@ export const AdminPackagesPage: React.FC = () => {
           features,
           deliverables,
           serviceIds: linkedServices.map((l) => l.serviceId),
-          price: editing.price === null || Number.isNaN(editing.price) ? null : Number(editing.price),
+          price: draftPricing?.bundleTotal ?? null,
         },
         isNew,
         user.uid,
@@ -196,6 +235,7 @@ export const AdminPackagesPage: React.FC = () => {
           id: l.id,
           serviceId: l.serviceId,
           quantity: l.quantity,
+          bundleUnitPrice: l.bundleUnitPrice,
           note: l.note,
         })),
         user.uid,
@@ -242,7 +282,8 @@ export const AdminPackagesPage: React.FC = () => {
             })
             .filter(Boolean);
           const allFeatures = Array.from(new Set([...pkgLinks, ...(pkg.features || [])]));
-          const hasPrice = pkg.price !== null && pkg.price !== undefined && pkg.price > 0;
+          const pricing = getPackageBundlePricing(pkg, packageServices, services);
+          const hasPrice = pricing.isPriced;
 
           return (
             <div key={pkg.id} className="bg-white rounded-2xl border border-[#E9DFF5] p-5 space-y-4 flex flex-col justify-between">
@@ -278,7 +319,7 @@ export const AdminPackagesPage: React.FC = () => {
                     </p>
                   </div>
                   <span className="text-sm font-bold text-[#6D4C9E] tabular-nums shrink-0">
-                    {hasPrice ? formatPrice(pkg.price) : 'تواصل معنا'}
+                    {hasPrice ? formatPrice(pricing.bundleTotal) : 'تواصل معنا'}
                   </span>
                 </div>
 
@@ -365,21 +406,29 @@ export const AdminPackagesPage: React.FC = () => {
 
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
               <div>
-                <label className="block text-xs font-semibold mb-1">السعر (ر.س)</label>
+                <label className="block text-xs font-semibold mb-1">
+                  نسبة خصم الباقة الافتراضية ٪
+                </label>
                 <input
                   type="number"
                   min={0}
+                  max={90}
                   step="any"
-                  placeholder="فارغ = تواصل معنا"
-                  value={editing.price ?? ''}
+                  value={editing.bundleDiscountPercent ?? 0}
                   onChange={(e) =>
                     setEditing({
                       ...editing,
-                      price: e.target.value === '' ? null : Number(e.target.value),
+                      bundleDiscountPercent: Math.min(
+                        90,
+                        Math.max(0, Number(e.target.value) || 0)
+                      ),
                     })
                   }
                   className="w-full px-3 py-2 rounded-xl border border-[#D4C2EB] text-sm tabular-nums"
                 />
+                <p className="text-[11px] text-[#6E6282] mt-1">
+                  سعر الباقة يُحسب تلقائياً من خدماتها.
+                </p>
               </div>
               <div>
                 <label className="block text-xs font-semibold mb-1">مدة تقديم الخدمة (اختياري)</label>
@@ -513,8 +562,16 @@ export const AdminPackagesPage: React.FC = () => {
                         key={link.id}
                         className="flex flex-wrap items-center gap-2 bg-white border border-[#E9DFF5] rounded-xl p-2.5 text-xs"
                       >
-                        <span className="font-bold text-[#2B1D42] min-w-[120px]">
+                        <span className="font-bold text-[#2B1D42] min-w-[140px]">
                           {svc?.name || link.serviceId}
+                          <span className="block font-normal text-[#6E6282]">
+                            منفردة: {svc?.price ? formatPrice(svc.price) : 'غير مسعرة'}
+                            {' · '}داخل الباقة:{' '}
+                            {draftPricing?.lines[idx]?.bundleUnitPrice !== null &&
+                            draftPricing?.lines[idx]?.bundleUnitPrice !== undefined
+                              ? formatPrice(draftPricing.lines[idx].bundleUnitPrice)
+                              : '—'}
+                          </span>
                         </span>
                         <input
                           type="number"
@@ -529,6 +586,24 @@ export const AdminPackagesPage: React.FC = () => {
                           }}
                           className="w-16 px-2 py-1 rounded-lg border border-[#D4C2EB] text-center tabular-nums"
                           title="الكمية"
+                        />
+                        <input
+                          type="number"
+                          min={0}
+                          step="any"
+                          placeholder="سعر يدوي (اختياري)"
+                          value={link.bundleUnitPrice ?? ''}
+                          onChange={(e) => {
+                            const val =
+                              e.target.value === '' ? null : Math.max(0, Number(e.target.value) || 0);
+                            setLinkedServices((prev) =>
+                              prev.map((item, i) =>
+                                i === idx ? { ...item, bundleUnitPrice: val } : item
+                              )
+                            );
+                          }}
+                          className="w-32 px-2 py-1 rounded-lg border border-[#D4C2EB] text-center tabular-nums"
+                          title="اتركيه فارغاً لاستخدام نسبة خصم الباقة"
                         />
                         <input
                           type="text"
@@ -573,6 +648,34 @@ export const AdminPackagesPage: React.FC = () => {
                   })}
                 </div>
               )}
+              <div className="rounded-xl bg-white border border-[#E9DFF5] p-3 text-xs space-y-1">
+                <div className="flex justify-between">
+                  <span>مجموع الخدمات منفردة</span>
+                  <strong className="tabular-nums">
+                    {draftPricing?.standaloneTotal !== null &&
+                    draftPricing?.standaloneTotal !== undefined
+                      ? formatPrice(draftPricing.standaloneTotal)
+                      : 'غير مكتمل التسعير'}
+                  </strong>
+                </div>
+                <div className="flex justify-between text-[#5B3A8C]">
+                  <span>سعر الباقة المحسوب</span>
+                  <strong className="tabular-nums">
+                    {draftPricing?.bundleTotal !== null &&
+                    draftPricing?.bundleTotal !== undefined
+                      ? formatPrice(draftPricing.bundleTotal)
+                      : '—'}
+                  </strong>
+                </div>
+                <div className="flex justify-between text-emerald-700">
+                  <span>توفير العميل</span>
+                  <strong className="tabular-nums">
+                    {draftPricing?.savings !== null && draftPricing?.savings !== undefined
+                      ? `${formatPrice(draftPricing.savings)} (${draftPricing.savingsPercent || 0}٪)`
+                      : '—'}
+                  </strong>
+                </div>
+              </div>
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">

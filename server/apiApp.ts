@@ -9,6 +9,8 @@ import {
   DEFAULT_RECIPIENT_EMAIL,
   extractDomainFromAddress,
   isConsumerEmailDomain,
+  isValidDomainName,
+  isValidEmailAddress,
   isResendTestAddress,
   mapWebhookEventToLogUpdate,
   NEW_ORDER_EMAIL_SUBJECT,
@@ -36,7 +38,6 @@ import type {
   PaymentStatus,
 } from '../src/types/ertah';
 import {
-  applyAdminLedgerAction,
   calculateServerOrderFinancials,
   normalizeDepositConfig,
   type AdminLedgerAction,
@@ -49,6 +50,22 @@ import {
   sha256Hex,
   type RuntimeEnv,
 } from './runtimeEnv';
+import {
+  canAssignAdminRole,
+  hasAdminRole,
+  normalizeAdminRole,
+  type AdminRole,
+} from './adminRoles';
+import {
+  apiSecurityHeaders,
+  isAllowedRequestOrigin,
+  MAX_API_BODY_BYTES,
+  MAX_JSON_BODY_BYTES,
+  MAX_UPLOAD_JSON_BODY_BYTES,
+  readLimitedRequestText,
+  safePublicError,
+} from './security';
+import { calculateBundlePricing } from '../shared/packagePricing';
 
 const ROOT_ADMIN_EMAIL = 'artah.store1@gmail.com';
 
@@ -108,51 +125,115 @@ async function authenticateRequest(
   return { user: data.user, token };
 }
 
-async function verifyAdminCaller(env: RuntimeEnv, user: User): Promise<boolean> {
-  if (!user.email_confirmed_at) return false;
+interface AdminCaller {
+  role: AdminRole;
+  isRoot: boolean;
+}
+
+async function resolveAdminCaller(
+  env: RuntimeEnv,
+  user: User
+): Promise<AdminCaller | null> {
+  if (!user.email_confirmed_at) return null;
   const email = (user.email || '').toLowerCase();
   if (email === ROOT_ADMIN_EMAIL) {
-    return true;
+    return { role: 'super_admin', isRoot: true };
   }
   const admin = getSupabaseAdmin(env);
-  if (!admin) return false;
+  if (!admin) return null;
   const { data } = await admin
     .from('admin_roles')
-    .select('active')
+    .select('active, role')
     .eq('uid', user.id)
     .maybeSingle();
-  return Boolean(data?.active);
+  if (!data?.active) return null;
+  const role = normalizeAdminRole(data.role);
+  return role ? { role, isRoot: false } : null;
+}
+
+async function verifyAdminCaller(
+  env: RuntimeEnv,
+  user: User,
+  minimumRole: AdminRole = 'staff'
+): Promise<boolean> {
+  const caller = await resolveAdminCaller(env, user);
+  return hasAdminRole(caller?.role, minimumRole);
+}
+
+function isCloudflareWorkersRuntime(): boolean {
+  return (
+    typeof (globalThis as Record<string, unknown>).WebSocketPair !== 'undefined' ||
+    (typeof navigator !== 'undefined' && navigator.userAgent === 'Cloudflare-Workers')
+  );
 }
 
 function getClientIp(c: Context): string {
-  const cfIp = (c.req.header('cf-connecting-ip') || '').trim();
-  if (cfIp) return cfIp;
-  const fwd = c.req.header('x-forwarded-for') || '';
-  const first = fwd.split(',')[0]?.trim();
-  return first || 'unknown';
+  // Forwarding headers are attacker-controlled unless a trusted edge sets
+  // them. Cloudflare sets cf-connecting-ip; the Node bridge overwrites the
+  // internal header from the socket address before calling this app.
+  if (isCloudflareWorkersRuntime()) {
+    return (c.req.header('cf-connecting-ip') || '').trim() || 'unknown';
+  }
+  return (c.req.header('x-ertah-client-ip') || '').trim() || 'unknown';
 }
 
 function getAppOrigin(c: Context, env: RuntimeEnv, defaultPort = 3000): string {
-  if (env.APP_URL) return env.APP_URL.replace(/\/$/, '');
-  const fwdProto = (c.req.header('x-forwarded-proto') || '').split(',')[0]?.trim();
-  const fwdHost = (c.req.header('x-forwarded-host') || c.req.header('host') || '').trim();
-  if (fwdHost) {
-    return `${fwdProto || 'https'}://${fwdHost}`;
+  if (env.APP_URL) {
+    try {
+      const configured = new URL(env.APP_URL);
+      if (
+        configured.protocol === 'https:' ||
+        configured.hostname === 'localhost' ||
+        configured.hostname === '127.0.0.1'
+      ) {
+        return configured.origin;
+      }
+    } catch {
+      // Fall through to the request origin rather than trusting raw config.
+    }
   }
   try {
-    return new URL(c.req.url).origin;
+    const requestUrl = new URL(c.req.url);
+    if (
+      requestUrl.hostname === 'localhost' ||
+      requestUrl.hostname === '127.0.0.1'
+    ) {
+      return requestUrl.origin;
+    }
+    // Do not build admin links from an untrusted Host header in production.
+    // APP_URL must be configured; '#' keeps the email usable without a
+    // potentially misleading link.
+    return '#';
   } catch {
     return `http://localhost:${defaultPort}`;
   }
 }
 
-async function readJsonBody(c: Context): Promise<Record<string, unknown>> {
+async function readJsonBody(
+  c: Context,
+  maxBytes = MAX_JSON_BODY_BYTES
+): Promise<Record<string, unknown>> {
+  const text = await readLimitedRequestText(c.req.raw, maxBytes);
+  if (!text.trim()) return {};
   try {
-    const parsed = await c.req.json();
-    return parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : {};
+    const parsed = JSON.parse(text) as unknown;
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : {};
   } catch {
     return {};
   }
+}
+
+function parsePagination(c: Context): { limit: number; offset: number } {
+  const rawLimit = Number(c.req.query('limit') || 100);
+  const rawOffset = Number(c.req.query('offset') || 0);
+  return {
+    limit: Number.isFinite(rawLimit)
+      ? Math.min(200, Math.max(1, Math.floor(rawLimit)))
+      : 100,
+    offset: Number.isFinite(rawOffset) ? Math.max(0, Math.floor(rawOffset)) : 0,
+  };
 }
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
@@ -196,6 +277,7 @@ function mapPackageOrderRow(row: any): PackageOrderRecord {
         : Number(row.package_price),
     packageQuantity: Number(row.package_quantity || 1),
     packageFeatures: Array.isArray(row.package_features) ? row.package_features : [],
+    packageItems: Array.isArray(row.package_items) ? row.package_items : [],
     servicesItems: Array.isArray(row.services_items) ? row.services_items : [],
     totalAmount: totalAmt,
     depositRequired,
@@ -259,6 +341,84 @@ function mapPaymentRow(row: any): PaymentRecord {
 export function createApiApp(options: ApiAppOptions = {}) {
   const app = new Hono();
   const { smtpAdapter, defaultPort = 3000 } = options;
+  app.onError((_err, c) => {
+    for (const [name, value] of Object.entries(apiSecurityHeaders())) {
+      c.header(name, value);
+    }
+    return c.json({ error: 'حدث خطأ داخلي. حاول مرة أخرى لاحقاً.' }, 500);
+  });
+
+  app.use('/api/*', async (c, next) => {
+    const env = getEnv(c);
+    const method = c.req.method.toUpperCase();
+    const path = new URL(c.req.url).pathname;
+    const declaredHeader = c.req.header('content-length');
+    const declaredLength = Number(declaredHeader || 0);
+    const earlyError = (message: string, status: 403 | 413) => {
+      for (const [name, value] of Object.entries(apiSecurityHeaders())) {
+        c.header(name, value);
+      }
+      return c.json({ error: message }, status);
+    };
+    if (
+      declaredHeader !== undefined &&
+      (!/^\d+$/.test(declaredHeader.trim()) || declaredLength > MAX_API_BODY_BYTES)
+    ) {
+      return earlyError('حجم الطلب أكبر من الحد المسموح.', 413);
+    }
+    if (
+      ['POST', 'PUT', 'PATCH', 'DELETE'].includes(method) &&
+      path !== '/api/webhooks/resend' &&
+      !isAllowedRequestOrigin({
+        origin: c.req.header('origin'),
+        requestUrl: c.req.url,
+        appUrl: env.APP_URL,
+      })
+    ) {
+      return earlyError('مصدر الطلب غير مصرح به.', 403);
+    }
+    await next();
+    for (const [name, value] of Object.entries(apiSecurityHeaders())) {
+      c.header(name, value);
+    }
+    if (new URL(c.req.url).protocol === 'https:') {
+      c.header('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+    }
+  });
+
+  async function enforceRateLimit(
+    c: Context,
+    admin: SupabaseClient | null,
+    bucket: string,
+    key: string,
+    limit: number,
+    windowSeconds = 3600
+  ): Promise<Response | null> {
+    if (!admin) {
+      return c.json({ error: 'إعدادات الخادم غير مكتملة.' }, 503);
+    }
+    const keyHash = await sha256Hex(`${bucket}:${key}`);
+    const { data, error } = await admin.rpc('check_security_rate_limit', {
+      p_bucket: bucket,
+      p_key_hash: keyHash,
+      p_limit: limit,
+      p_window_seconds: windowSeconds,
+    });
+    if (error || !data) {
+      return c.json(
+        { error: 'تعذر التحقق من حد الطلبات حالياً. حاول بعد قليل.' },
+        503
+      );
+    }
+    if (data.allowed === false) {
+      c.header('Retry-After', String(windowSeconds));
+      return c.json(
+        { error: 'تم تجاوز الحد المسموح للطلبات. حاول لاحقاً.' },
+        429
+      );
+    }
+    return null;
+  }
 
   async function dispatchOrderEmail(
     admin: SupabaseClient,
@@ -295,7 +455,7 @@ export function createApiApp(options: ApiAppOptions = {}) {
     if (!dispatchOptions?.allowDuplicate && !dispatchOptions?.existingLogId) {
       const { data: existingDelivered } = await admin
         .from('email_notifications')
-        .select('id, status, provider_message_id')
+        .select('id, status, provider_message_id, updated_at, created_at')
         .eq('order_id', order.id)
         .eq('notification_type', 'new_order')
         .in('status', ['sending', 'accepted', 'delivered', 'sent'])
@@ -303,11 +463,26 @@ export function createApiApp(options: ApiAppOptions = {}) {
         .maybeSingle();
 
       if (existingDelivered) {
-        return {
-          emailStatus: 'sent',
-          emailError: '',
-          messageId: String(existingDelivered.provider_message_id || ''),
-          skippedDuplicate: true,
+        const lastTouched = Date.parse(
+          String(existingDelivered.updated_at || existingDelivered.created_at || '')
+        );
+        const staleSending =
+          existingDelivered.status === 'sending' &&
+          Number.isFinite(lastTouched) &&
+          Date.now() - lastTouched > 10 * 60 * 1000;
+        if (!staleSending) {
+          return {
+            emailStatus: 'sent',
+            emailError: '',
+            messageId: String(existingDelivered.provider_message_id || ''),
+            skippedDuplicate: true,
+          };
+        }
+        // Recover a crashed claim through the normal retry claim path.
+        dispatchOptions = {
+          ...dispatchOptions,
+          existingLogId: String(existingDelivered.id),
+          retryCount: 1,
         };
       }
     }
@@ -315,7 +490,7 @@ export function createApiApp(options: ApiAppOptions = {}) {
     const adminUrl = `${appOrigin}/admin/orders?order=${encodeURIComponent(order.orderNumber)}`;
     const logId =
       dispatchOptions?.existingLogId ||
-      `eml-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+      `eml-${crypto.randomUUID()}`;
 
     if (dispatchOptions?.existingLogId) {
       const { data: claimedRetry, error: claimErr } = await admin
@@ -342,7 +517,7 @@ export function createApiApp(options: ApiAppOptions = {}) {
       if (claimErr) {
         return {
           emailStatus: 'failed',
-          emailError: claimErr.message,
+          emailError: safePublicError(claimErr, 'تعذر إرسال البريد الإلكتروني'),
         };
       }
     } else {
@@ -357,6 +532,9 @@ export function createApiApp(options: ApiAppOptions = {}) {
         status: 'sending',
         retry_count: dispatchOptions?.retryCount || 0,
         error_message: '',
+        idempotency_key: dispatchOptions?.allowDuplicate
+          ? `new_order:${order.id}:${logId}`
+          : `new_order:${order.id}`,
       });
       if (lockErr) {
         if (lockErr.code === '23505') {
@@ -368,7 +546,7 @@ export function createApiApp(options: ApiAppOptions = {}) {
         }
         return {
           emailStatus: 'failed',
-          emailError: lockErr.message,
+          emailError: safePublicError(lockErr, 'تعذر إرسال البريد الإلكتروني'),
         };
       }
     }
@@ -423,7 +601,7 @@ export function createApiApp(options: ApiAppOptions = {}) {
       });
       return { emailStatus: 'sent', emailError: '', messageId: sendRes.messageId || '' };
     } catch (err) {
-      const errMsg = err instanceof Error ? err.message : 'تعذر إرسال البريد الإلكتروني';
+      const errMsg = safePublicError(err, 'تعذر إرسال البريد الإلكتروني');
       await admin
         .from('package_orders')
         .update({ email_status: 'failed', email_error: errMsg.slice(0, 500) })
@@ -454,7 +632,7 @@ export function createApiApp(options: ApiAppOptions = {}) {
             .maybeSingle();
           if (adminRoleRow?.uid) {
             await admin.from('notifications').insert({
-              id: `ntf-${Date.now()}-emlfail`,
+              id: `ntf-${randomHex(16)}`,
               target_role: 'admin',
               user_id: adminRoleRow.uid,
               created_by: 'system',
@@ -473,20 +651,7 @@ export function createApiApp(options: ApiAppOptions = {}) {
     }
   }
 
-  app.get('/api/health', (c) => {
-    const env = getEnv(c);
-    const { supabaseUrl, supabaseAnonKey, supabaseServiceRoleKey } = getSupabaseCredentials(env);
-    const isCloudflareWorkers =
-      typeof (globalThis as Record<string, unknown>).WebSocketPair !== 'undefined' ||
-      (typeof navigator !== 'undefined' && navigator.userAgent === 'Cloudflare-Workers');
-    return c.json({
-      ok: true,
-      backend: 'supabase',
-      runtime: isCloudflareWorkers ? 'cloudflare-workers' : 'node',
-      supabaseConfigured: Boolean(supabaseUrl && supabaseAnonKey),
-      serviceRoleConfigured: Boolean(supabaseUrl && supabaseServiceRoleKey),
-    });
-  });
+  app.get('/api/health', (c) => c.json({ ok: true }));
 
   app.get('/api/public-config', (c) => {
     const env = getEnv(c);
@@ -507,53 +672,106 @@ export function createApiApp(options: ApiAppOptions = {}) {
         return c.json({ error: 'يجب تسجيل الدخول لرفع إيصال التحويل.' }, 401);
       }
 
-      const body = await readJsonBody(c);
+      const body = await readJsonBody(c, MAX_UPLOAD_JSON_BODY_BYTES);
       const { bookingId, paymentId, bankName, accountHolder, transferRef, receiptDataUrl } = body;
 
       if (!bookingId || !paymentId || !receiptDataUrl) {
         return c.json({ error: 'بيانات إيصال التحويل غير مكتملة.' }, 400);
       }
 
-      const { mime, bytes } = parseDataUrl(String(receiptDataUrl));
-      const ext = mime === 'image/png' ? 'png' : mime === 'image/webp' ? 'webp' : 'jpg';
-      const storagePath = `${auth.user.id}/${bookingId}-${Date.now()}.${ext}`;
+      const cleanBookingId = String(bookingId).trim();
+      const cleanPaymentId = String(paymentId).trim();
+      if (
+        cleanBookingId.length > 100 ||
+        cleanPaymentId.length > 100 ||
+        String(bankName || '').trim().length < 2 ||
+        String(accountHolder || '').trim().length < 2 ||
+        String(bankName || '').length > 120 ||
+        String(accountHolder || '').length > 120 ||
+        String(transferRef || '').length > 120
+      ) {
+        return c.json({ error: 'بيانات إيصال التحويل غير صالحة.' }, 400);
+      }
 
       const admin = getSupabaseAdmin(env);
       const userClient = getSupabaseUserClient(env, auth.token);
-      const storageClient = admin || userClient;
-      if (!storageClient) {
+      if (!admin || !userClient) {
         return c.json({ error: 'لم تكتمل إعدادات Supabase في الخادم بعد.' }, 503);
       }
+      const limited = await enforceRateLimit(
+        c,
+        admin,
+        'upload_receipt_user',
+        auth.user.id,
+        10
+      );
+      if (limited) return limited;
+      const ipLimited = await enforceRateLimit(
+        c,
+        admin,
+        'upload_receipt_ip',
+        getClientIp(c),
+        30
+      );
+      if (ipLimited) return ipLimited;
+
+      const [{ data: bookingRow }, { data: paymentRow }] = await Promise.all([
+        admin
+          .from('bookings')
+          .select('id,user_id,status,payment_method,payment_status')
+          .eq('id', cleanBookingId)
+          .maybeSingle(),
+        admin
+          .from('payments')
+          .select('id,booking_id,user_id,method,status')
+          .eq('id', cleanPaymentId)
+          .maybeSingle(),
+      ]);
+      if (
+        !bookingRow ||
+        bookingRow.user_id !== auth.user.id ||
+        bookingRow.status === 'cancelled' ||
+        bookingRow.payment_method !== 'bank_transfer' ||
+        !['unpaid', 'awaiting_deposit', 'rejected'].includes(bookingRow.payment_status) ||
+        !paymentRow ||
+        paymentRow.booking_id !== cleanBookingId ||
+        paymentRow.user_id !== auth.user.id ||
+        paymentRow.method !== 'bank_transfer' ||
+        !['unpaid', 'rejected'].includes(paymentRow.status)
+      ) {
+        return c.json({ error: 'الحجز أو سجل الدفع لا يسمح برفع إيصال جديد.' }, 403);
+      }
+
+      const { mime, bytes } = parseDataUrl(String(receiptDataUrl));
+      const ext = mime === 'image/png' ? 'png' : mime === 'image/webp' ? 'webp' : 'jpg';
+      const storagePath = `${auth.user.id}/${cleanBookingId}-${Date.now()}.${ext}`;
+      const storageClient = admin;
 
       const { error: uploadErr } = await storageClient.storage
         .from('ertah-receipts')
         .upload(storagePath, bytes, { contentType: mime, upsert: false });
 
       if (uploadErr) {
-        return c.json({ error: uploadErr.message }, 400);
+        return c.json({ error: safePublicError(uploadErr, 'تعذر إتمام الطلب.') }, 400);
       }
 
-      const rpcClient = userClient || admin;
-      if (!rpcClient) {
-        return c.json({ error: 'تعذر الاتصال بقاعدة البيانات.' }, 503);
-      }
-
-      const { data: transferId, error: rpcErr } = await rpcClient.rpc('submit_ertah_transfer', {
-        p_booking_id: String(bookingId),
-        p_payment_id: String(paymentId),
-        p_bank_name: String(bankName || ''),
-        p_account_holder: String(accountHolder || ''),
-        p_transfer_ref: String(transferRef || ''),
+      const { data: transferId, error: rpcErr } = await userClient.rpc('submit_ertah_transfer', {
+        p_booking_id: cleanBookingId,
+        p_payment_id: cleanPaymentId,
+        p_bank_name: String(bankName || '').trim(),
+        p_account_holder: String(accountHolder || '').trim(),
+        p_transfer_ref: String(transferRef || '').trim(),
         p_receipt_path: storagePath,
       });
 
       if (rpcErr) {
-        return c.json({ error: rpcErr.message }, 400);
+        await admin.storage.from('ertah-receipts').remove([storagePath]).catch(() => undefined);
+        return c.json({ error: safePublicError(rpcErr, 'تعذر إتمام الطلب.') }, 400);
       }
 
       return c.json({ transferId, storagePath });
     } catch (err) {
-      return c.json({ error: err instanceof Error ? err.message : 'تعذر رفع الإيصال' }, 400);
+      return c.json({ error: safePublicError(err, 'تعذر رفع الإيصال') }, 400);
     }
   });
 
@@ -562,28 +780,34 @@ export function createApiApp(options: ApiAppOptions = {}) {
     try {
       const env = getEnv(c);
       const auth = await authenticateRequest(c, env);
-      if (!auth || !(await verifyAdminCaller(env, auth.user))) {
+      if (!auth || !(await verifyAdminCaller(env, auth.user, 'manager'))) {
         return c.json({ error: 'صلاحية الإدارة مطلوبة لرفع الصور.' }, 403);
       }
 
-      const body = await readJsonBody(c);
-      const { folder, dataUrl } = body;
-      const safeFolder = String(folder || 'catalog').replace(/[^a-z0-9_-]/gi, '');
-      const { mime, bytes } = parseDataUrl(String(dataUrl || ''));
-      const ext = mime === 'image/png' ? 'png' : mime === 'image/webp' ? 'webp' : 'jpg';
-      const storagePath = `${safeFolder}/${Date.now()}-${Math.random().toString(36).slice(2, 8)}.${ext}`;
-
-      const storageClient = getSupabaseAdmin(env) || getSupabaseUserClient(env, auth.token);
-      if (!storageClient) {
+      const admin = getSupabaseAdmin(env);
+      if (!admin) {
         return c.json({ error: 'إعدادات Supabase غير مكتملة.' }, 503);
       }
+      const limited = await enforceRateLimit(c, admin, 'upload_media', auth.user.id, 60);
+      if (limited) return limited;
+
+      const body = await readJsonBody(c, MAX_UPLOAD_JSON_BODY_BYTES);
+      const { folder, dataUrl } = body;
+      const allowedFolders = new Set(['catalog', 'packages', 'services', 'hero', 'banners']);
+      const safeFolder = allowedFolders.has(String(folder || 'catalog'))
+        ? String(folder || 'catalog')
+        : 'catalog';
+      const { mime, bytes } = parseDataUrl(String(dataUrl || ''));
+      const ext = mime === 'image/png' ? 'png' : mime === 'image/webp' ? 'webp' : 'jpg';
+      const storagePath = `${safeFolder}/${Date.now()}-${crypto.randomUUID()}.${ext}`;
+      const storageClient = admin;
 
       const { error: uploadErr } = await storageClient.storage
         .from('ertah-media')
-        .upload(storagePath, bytes, { contentType: mime, upsert: true });
+        .upload(storagePath, bytes, { contentType: mime, upsert: false });
 
       if (uploadErr) {
-        return c.json({ error: uploadErr.message }, 400);
+        return c.json({ error: safePublicError(uploadErr, 'تعذر إتمام الطلب.') }, 400);
       }
 
       const { data: urlData } = storageClient.storage
@@ -592,7 +816,7 @@ export function createApiApp(options: ApiAppOptions = {}) {
 
       return c.json({ publicUrl: urlData.publicUrl, path: storagePath });
     } catch (err) {
-      return c.json({ error: err instanceof Error ? err.message : 'فشل رفع الصورة' }, 400);
+      return c.json({ error: safePublicError(err, 'فشل رفع الصورة') }, 400);
     }
   });
 
@@ -601,36 +825,81 @@ export function createApiApp(options: ApiAppOptions = {}) {
     try {
       const env = getEnv(c);
       const auth = await authenticateRequest(c, env);
-      if (!auth || !(await verifyAdminCaller(env, auth.user))) {
+      if (!auth || !(await verifyAdminCaller(env, auth.user, 'manager'))) {
         return c.json({ error: 'صلاحية الإدارة مطلوبة.' }, 403);
       }
 
-      const body = await readJsonBody(c);
-      const receiptPath = String(body.path || '');
-      if (!receiptPath) {
-        return c.json({ error: 'مسار الإيصال مفقود.' }, 400);
-      }
-      if (receiptPath.startsWith('data:') || receiptPath.startsWith('http')) {
-        return c.json({ url: receiptPath });
-      }
-
-      const client = getSupabaseAdmin(env) || getSupabaseUserClient(env, auth.token);
-      if (!client) {
+      const admin = getSupabaseAdmin(env);
+      if (!admin) {
         return c.json({ error: 'إعدادات Supabase غير مكتملة.' }, 503);
       }
+      const limited = await enforceRateLimit(
+        c,
+        admin,
+        'signed_receipt_url',
+        auth.user.id,
+        120
+      );
+      if (limited) return limited;
+
+      const body = await readJsonBody(c);
+      const receiptPath = String(body.path || '').trim();
+      if (
+        !receiptPath ||
+        receiptPath.length > 300 ||
+        receiptPath.startsWith('/') ||
+        receiptPath.includes('..') ||
+        receiptPath.includes('\\') ||
+        /^(data:|https?:)/i.test(receiptPath) ||
+        !/\.(jpe?g|png|webp)$/i.test(receiptPath)
+      ) {
+        return c.json({ error: 'مسار الإيصال غير صالح.' }, 400);
+      }
+      const [paymentRef, orderRef, transferRef] = await Promise.all([
+        admin.from('payments').select('id').eq('receipt_path', receiptPath).limit(1).maybeSingle(),
+        admin
+          .from('package_orders')
+          .select('id')
+          .eq('receipt_path', receiptPath)
+          .limit(1)
+          .maybeSingle(),
+        admin
+          .from('bank_transfers')
+          .select('id')
+          .eq('receipt_path', receiptPath)
+          .limit(1)
+          .maybeSingle(),
+      ]);
+      const referencedId =
+        paymentRef.data?.id || orderRef.data?.id || transferRef.data?.id || '';
+      if (!referencedId) {
+        return c.json({ error: 'الإيصال غير مرتبط بسجل دفع معروف.' }, 404);
+      }
+      const client = admin;
 
       const { data, error } = await client.storage
         .from('ertah-receipts')
-        .createSignedUrl(receiptPath, 60 * 15);
+        .createSignedUrl(receiptPath, 60 * 5);
+      if (!error) {
+        await admin.from('audit_logs').insert({
+          id: `log-${randomHex(16)}`,
+          actor_uid: auth.user.id,
+          actor_email: auth.user.email || 'admin',
+          action: 'view_receipt',
+          entity_type: 'receipt',
+          entity_id: String(referencedId),
+          details: 'signed receipt URL issued',
+        });
+      }
 
       if (error) {
-        return c.json({ error: error.message }, 400);
+        return c.json({ error: safePublicError(error, 'تعذر إتمام الطلب.') }, 400);
       }
 
       return c.json({ url: data.signedUrl });
     } catch (err) {
       return c.json(
-        { error: err instanceof Error ? err.message : 'تعذر إنشاء رابط المعاينة' },
+        { error: safePublicError(err, 'تعذر إنشاء رابط المعاينة') },
         500
       );
     }
@@ -641,26 +910,44 @@ export function createApiApp(options: ApiAppOptions = {}) {
     try {
       const env = getEnv(c);
       const auth = await authenticateRequest(c, env);
-      if (!auth || !(await verifyAdminCaller(env, auth.user))) {
-        return c.json({ error: 'صلاحية الإدارة مطلوبة.' }, 403);
+      const caller = auth ? await resolveAdminCaller(env, auth.user) : null;
+      if (!auth || !hasAdminRole(caller?.role, 'super_admin')) {
+        return c.json({ error: 'إدارة صلاحيات المشرفين متاحة للمدير الأعلى فقط.' }, 403);
       }
 
       const admin = getSupabaseAdmin(env);
       if (!admin) {
-        return c.json({ error: 'مفتاح SUPABASE_SERVICE_ROLE_KEY غير مضاف في الخادم.' }, 503);
+        return c.json({ error: 'إعدادات الخادم غير مكتملة.' }, 503);
       }
+      const limited = await enforceRateLimit(c, admin, 'assign_role', auth.user.id, 20);
+      if (limited) return limited;
 
       const body = await readJsonBody(c);
       const { uid, email, role } = body;
-      const cleanRole = role === 'staff' || role === 'super_admin' ? role : 'manager';
+      const cleanRole = normalizeAdminRole(role);
+      if (!cleanRole) {
+        return c.json({ error: 'دور الإدارة غير صالح.' }, 400);
+      }
+      const targetActive = body.active !== undefined ? Boolean(body.active) : true;
       let targetUid = String(uid || '').trim();
       const targetEmail = String(email || '').trim().toLowerCase();
 
       if (!targetUid && targetEmail) {
-        const { data: usersList } = await admin.auth.admin.listUsers();
-        const found = usersList?.users.find(
-          (u) => (u.email || '').toLowerCase() === targetEmail
-        );
+        let found: { id: string; email?: string } | undefined;
+        for (let page = 1; page <= 20 && !found; page++) {
+          const { data: usersList, error: listErr } = await admin.auth.admin.listUsers({
+            page,
+            perPage: 1000,
+          });
+          if (listErr) {
+            return c.json({ error: 'تعذر البحث عن المستخدم.' }, 500);
+          }
+          found = (usersList?.users || []).find(
+            (u: { id: string; email?: string }) =>
+              (u.email || '').toLowerCase() === targetEmail
+          );
+          if (!usersList?.users?.length || usersList.users.length < 1000) break;
+        }
         if (!found) {
           return c.json({ error: 'لم يتم العثور على مستخدم مسجل بهذا البريد الإلكتروني.' }, 404);
         }
@@ -671,31 +958,86 @@ export function createApiApp(options: ApiAppOptions = {}) {
         return c.json({ error: 'يرجى تحديد UID المستخدم أو بريده الإلكتروني.' }, 400);
       }
 
+      const { data: targetUserData, error: targetUserErr } =
+        await admin.auth.admin.getUserById(targetUid);
+      if (targetUserErr || !targetUserData?.user) {
+        return c.json({ error: 'المستخدم المستهدف غير موجود.' }, 404);
+      }
+      if (!targetUserData.user.email || !targetUserData.user.email_confirmed_at) {
+        return c.json(
+          { error: 'يجب أن يؤكد المستخدم بريده الإلكتروني قبل منحه صلاحية إدارة.' },
+          409
+        );
+      }
+      const resolvedTargetEmail = targetUserData.user.email.toLowerCase();
+      if (resolvedTargetEmail === ROOT_ADMIN_EMAIL && !caller?.isRoot) {
+        return c.json({ error: 'لا يمكن تعديل صلاحية حساب المالك.' }, 403);
+      }
+
+      const assignment = canAssignAdminRole({
+        actorRole: caller?.role ?? null,
+        actorIsRoot: Boolean(caller?.isRoot),
+        actorUid: auth.user.id,
+        targetUid,
+        targetRole: cleanRole,
+        targetActive,
+      });
+      if (assignment.allowed === false) {
+        return c.json({ error: assignment.reason }, 403);
+      }
+
+      const { data: existingRole } = await admin
+        .from('admin_roles')
+        .select('role, active, email')
+        .eq('uid', targetUid)
+        .maybeSingle();
+
+      if (
+        existingRole?.active &&
+        existingRole.role === 'super_admin' &&
+        (!targetActive || cleanRole !== 'super_admin')
+      ) {
+        const { count: activeSuperAdmins, error: countError } = await admin
+          .from('admin_roles')
+          .select('uid', { count: 'exact', head: true })
+          .eq('role', 'super_admin')
+          .eq('active', true);
+        if (countError) {
+          return c.json({ error: 'تعذر التحقق من عدد المديرين الأعلى.' }, 500);
+        }
+        if ((activeSuperAdmins ?? 0) <= 1 && !caller?.isRoot) {
+          return c.json(
+            { error: 'لا يمكن إزالة آخر مدير أعلى نشط.' },
+            409
+          );
+        }
+      }
+
       const { error } = await admin.from('admin_roles').upsert({
         uid: targetUid,
-        email: targetEmail,
-        name: String(body.name || '').trim(),
+        email: resolvedTargetEmail,
+        name: String(body.name || '').trim().slice(0, 120),
         role: cleanRole,
-        active: body.active !== undefined ? Boolean(body.active) : true,
+        active: targetActive,
       });
 
       if (error) {
-        return c.json({ error: error.message }, 400);
+        return c.json({ error: safePublicError(error, 'تعذر إتمام الطلب.') }, 400);
       }
 
       await admin.from('audit_logs').insert({
-        id: `log-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        id: `log-${crypto.randomUUID()}`,
         actor_uid: auth.user.id,
         actor_email: auth.user.email || 'admin',
         action: 'assign_admin_role',
         entity_type: 'admin_role',
         entity_id: targetUid,
-        details: `${cleanRole} (${targetEmail})`,
+        details: `${existingRole?.role || 'none'} -> ${cleanRole}; active=${targetActive} (${resolvedTargetEmail || existingRole?.email || ''})`,
       });
 
       return c.json({ ok: true, uid: targetUid });
     } catch (err) {
-      return c.json({ error: err instanceof Error ? err.message : 'تعذر منح الصلاحية' }, 500);
+      return c.json({ error: safePublicError(err, 'تعذر منح الصلاحية') }, 500);
     }
   });
 
@@ -703,7 +1045,7 @@ export function createApiApp(options: ApiAppOptions = {}) {
   app.post('/api/orders', async (c) => {
     try {
       const env = getEnv(c);
-      const body = await readJsonBody(c);
+      const body = await readJsonBody(c, MAX_UPLOAD_JSON_BODY_BYTES);
       if (String(body.companyWebsite || '').trim() !== '') {
         return c.json({ error: 'تم رفض الطلب للاشتباه في إرسال آلي.' }, 400);
       }
@@ -720,10 +1062,11 @@ export function createApiApp(options: ApiAppOptions = {}) {
       const paymentMethod = String(body.paymentMethod || '').trim();
       const notes = String(body.notes || '').trim().slice(0, 2000);
       const packageId = String(body.packageId || '').trim().slice(0, 80);
-      const packageQuantity = Math.max(
-        1,
-        Math.min(20, Math.floor(Number(body.packageQuantity || 1)))
-      );
+      const rawPackageQuantity = Number(body.packageQuantity ?? 1);
+      if (!Number.isFinite(rawPackageQuantity) || rawPackageQuantity < 1 || rawPackageQuantity > 20) {
+        return c.json({ error: 'كمية الباقة غير صحيحة.' }, 400);
+      }
+      const packageQuantity = Math.floor(rawPackageQuantity);
       const rawServices = Array.isArray(body.services) ? body.services.slice(0, 30) : [];
       const bankName = String(body.bankName || '').trim().slice(0, 120);
       const accountHolder = String(body.accountHolder || '').trim().slice(0, 120);
@@ -758,9 +1101,19 @@ export function createApiApp(options: ApiAppOptions = {}) {
         if (!/^\d{4}-\d{2}-\d{2}$/.test(eventDate)) {
           return c.json({ error: 'صيغة تاريخ المناسبة غير صحيحة.' }, 400);
         }
+        const parsedDate = new Date(`${eventDate}T00:00:00Z`);
+        if (
+          Number.isNaN(parsedDate.getTime()) ||
+          parsedDate.toISOString().slice(0, 10) !== eventDate
+        ) {
+          return c.json({ error: 'تاريخ المناسبة غير صحيح.' }, 400);
+        }
         if (eventDate < todayIso) {
           return c.json({ error: 'لا يمكن اختيار تاريخ سابق لتاريخ اليوم.' }, 400);
         }
+      }
+      if (eventTime && !/^([01]\d|2[0-3]):[0-5]\d$/.test(eventTime)) {
+        return c.json({ error: 'صيغة وقت المناسبة غير صحيحة.' }, 400);
       }
 
       // Validate optional receipt image BEFORE calling Supabase
@@ -771,7 +1124,7 @@ export function createApiApp(options: ApiAppOptions = {}) {
         } catch (err) {
           return c.json(
             {
-              error: err instanceof Error ? err.message : 'صيغة إيصال التحويل غير صالحة.',
+              error: safePublicError(err, 'صيغة إيصال التحويل غير صالحة.'),
             },
             400
           );
@@ -807,16 +1160,8 @@ export function createApiApp(options: ApiAppOptions = {}) {
       ]);
 
       if (packagesErr || servicesErr || pkgServicesErr || storeErr) {
-        const dbErrMsg =
-          storeErr?.message ||
-          packagesErr?.message ||
-          servicesErr?.message ||
-          pkgServicesErr?.message ||
-          'Database read error';
         return c.json(
-          {
-            error: `تعذر قراءة بيانات الكتالوج أو إعدادات العربون من قاعدة البيانات: ${dbErrMsg}`,
-          },
+          { error: 'تعذر قراءة بيانات الكتالوج أو إعدادات العربون حالياً.' },
           503
         );
       }
@@ -824,11 +1169,12 @@ export function createApiApp(options: ApiAppOptions = {}) {
       let chosenPkgName = '';
       let chosenPkgPrice: number | null = null;
       let chosenPkgFeatures: string[] = [];
+      let chosenPkgItems: PackageOrderRecord['packageItems'] = [];
       const pricedLines: PricedOrderLineInput[] = [];
 
       if (packageId) {
         const pkgRow = (dbPackages || []).find((p) => p.id === packageId);
-        if (!pkgRow || pkgRow.is_visible === false) {
+        if (!pkgRow || pkgRow.is_visible === false || pkgRow.is_active === false) {
           return c.json({ error: 'الباقة المختارة غير موجودة أو غير متاحة.' }, 400);
         }
         if (
@@ -842,9 +1188,47 @@ export function createApiApp(options: ApiAppOptions = {}) {
           );
         }
         chosenPkgName = pkgRow.name;
-        const rawP =
-          pkgRow.price === null || pkgRow.price === undefined ? null : Number(pkgRow.price);
-        chosenPkgPrice = rawP !== null && Number.isFinite(rawP) && rawP > 0 ? rawP : null;
+        const bundleLinks = (dbPkgServices || []).filter(
+          (ps) => ps.package_id === packageId
+        );
+        const bundlePricing = calculateBundlePricing(
+          bundleLinks.map((ps) => {
+            const svc = (dbServices || []).find((item) => item.id === ps.service_id);
+            return {
+              serviceId: ps.service_id,
+              name: svc?.name || ps.service_id,
+              quantity: Number(ps.quantity || 1),
+              standaloneUnitPrice:
+                svc?.is_active === false || svc?.price === null || svc?.price === undefined
+                  ? null
+                  : Number(svc.price),
+              bundleUnitPriceOverride:
+                ps.bundle_unit_price === null || ps.bundle_unit_price === undefined
+                  ? null
+                  : Number(ps.bundle_unit_price),
+              note: ps.note || '',
+            };
+          }),
+          pkgRow.bundle_discount_percent || 0
+        );
+        if (bundleLinks.length > 0 && bundlePricing.isPriced && !bundlePricing.isDiscounted) {
+          return c.json(
+            { error: 'هذه الباقة غير مهيأة بسعر مخفض صحيح حالياً.' },
+            409
+          );
+        }
+        chosenPkgPrice = bundlePricing.isPriced ? bundlePricing.bundleTotal : null;
+        chosenPkgItems = bundlePricing.lines.map((line) => ({
+          serviceId: line.serviceId,
+          name: line.name,
+          quantity: line.quantity,
+          standaloneUnitPrice: line.standaloneUnitPrice,
+          bundleUnitPrice: line.bundleUnitPrice,
+          standaloneLineTotal: line.standaloneLineTotal,
+          bundleLineTotal: line.bundleLineTotal,
+          savings: line.savings,
+          note: line.note || '',
+        }));
 
         const linkedNames = (dbPkgServices || [])
           .filter((ps) => ps.package_id === packageId)
@@ -878,11 +1262,21 @@ export function createApiApp(options: ApiAppOptions = {}) {
       }
 
       const serviceLines: PackageOrderServiceLine[] = [];
+      const mergedServices = new Map<string, number>();
       for (const item of rawServices) {
-        const sId = String((item as Record<string, unknown>)?.id || '').trim();
+        const sId = String((item as Record<string, unknown>)?.id || '').trim().slice(0, 80);
         if (!sId) continue;
+        const rawQty = Number((item as Record<string, unknown>)?.quantity ?? 1);
+        if (!Number.isFinite(rawQty) || rawQty < 1 || rawQty > 100) {
+          return c.json({ error: 'كمية إحدى الخدمات غير صحيحة.' }, 400);
+        }
+        mergedServices.set(sId, (mergedServices.get(sId) || 0) + Math.floor(rawQty));
+      }
+      for (const [sId, mergedQty] of mergedServices) {
         const svcRow = (dbServices || []).find((s) => s.id === sId);
-        if (!svcRow) continue;
+        if (!svcRow || svcRow.is_active === false) {
+          return c.json({ error: 'إحدى الخدمات المختارة غير متاحة.' }, 400);
+        }
         if (
           Array.isArray(svcRow.cities) &&
           svcRow.cities.length > 0 &&
@@ -894,8 +1288,13 @@ export function createApiApp(options: ApiAppOptions = {}) {
           );
         }
         const maxQty = svcRow.allow_quantity ? Math.max(1, Number(svcRow.max_quantity || 20)) : 1;
-        const rawQty = Number((item as Record<string, unknown>)?.quantity || 1);
-        const qty = Math.max(1, Math.min(maxQty, Math.floor(rawQty)));
+        if (mergedQty > maxQty) {
+          return c.json(
+            { error: `الكمية القصوى لخدمة "${svcRow.name}" هي ${maxQty}.` },
+            400
+          );
+        }
+        const qty = mergedQty;
         const rawUnit =
           svcRow.price === null || svcRow.price === undefined ? null : Number(svcRow.price);
         const unitPrice = rawUnit !== null && Number.isFinite(rawUnit) && rawUnit > 0 ? rawUnit : null;
@@ -943,7 +1342,7 @@ export function createApiApp(options: ApiAppOptions = {}) {
         return c.json(
           {
             error:
-              calcErr instanceof Error ? calcErr.message : 'تعذر حساب العربون من إعدادات المتجر.',
+              safePublicError(calcErr, 'تعذر حساب العربون من إعدادات المتجر.'),
           },
           400
         );
@@ -989,6 +1388,32 @@ export function createApiApp(options: ApiAppOptions = {}) {
         );
       }
 
+      let slotReserved = false;
+      if (financials.requiresSchedule && eventDate && eventTime) {
+        const { error: reserveErr } = await admin.rpc('reserve_package_order_slot', {
+          p_city: city,
+          p_event_date: eventDate,
+          p_event_time: eventTime,
+          p_order_id: '',
+        });
+        if (reserveErr) {
+          return c.json(
+            { error: safePublicError(reserveErr, 'هذا الموعد غير متاح.') },
+            409
+          );
+        }
+        slotReserved = true;
+      }
+      const releaseSlot = async () => {
+        if (!slotReserved) return;
+        slotReserved = false;
+        await admin.rpc('release_package_order_slot', {
+          p_city: city,
+          p_event_date: eventDate,
+          p_event_time: eventTime,
+        });
+      };
+
       // Optional caller authentication so order links to customer account if signed in
       const callerAuth = await authenticateRequest(c, env);
 
@@ -997,9 +1422,8 @@ export function createApiApp(options: ApiAppOptions = {}) {
         2,
         '0'
       )}${String(now.getDate()).padStart(2, '0')}`;
-      const rand4 = Math.floor(1000 + Math.random() * 9000);
-      const orderId = `ord-${Date.now()}-${rand4}`;
-      const orderNumber = `ERT-ORD-${yymmdd}-${rand4}`;
+      const orderId = `ord-${randomHex(16)}`;
+      const orderNumber = `ERT-ORD-${yymmdd}-${randomHex(4).toUpperCase()}`;
 
       // Upload optional bank transfer receipt to private bucket `ertah-receipts`
       let uploadedReceiptPath = '';
@@ -1018,7 +1442,8 @@ export function createApiApp(options: ApiAppOptions = {}) {
             upsert: false,
           });
         if (uploadErr) {
-          return c.json({ error: `تعذر رفع صورة إيصال التحويل: ${uploadErr.message}` }, 400);
+          await releaseSlot();
+          return c.json({ error: `تعذر رفع صورة إيصال التحويل.` }, 400);
         }
         uploadedReceiptPath = storagePath;
       }
@@ -1046,6 +1471,7 @@ export function createApiApp(options: ApiAppOptions = {}) {
         package_price: chosenPkgPrice,
         package_quantity: packageQuantity,
         package_features: chosenPkgFeatures,
+        package_items: chosenPkgItems,
         services_items: serviceLines,
         total_amount:
           financials.totalAmount > 0 ? financials.totalAmount : financials.hasUnpricedItems ? null : 0,
@@ -1078,7 +1504,8 @@ export function createApiApp(options: ApiAppOptions = {}) {
         if (uploadedReceiptPath) {
           await admin.storage.from('ertah-receipts').remove([uploadedReceiptPath]).catch(() => undefined);
         }
-        return c.json({ error: insertErr?.message || 'تعذر حفظ الطلب في قاعدة البيانات.' }, 400);
+        await releaseSlot();
+        return c.json({ error: 'تعذر حفظ الطلب. تحقق من البيانات وحاول مرة أخرى.' }, 400);
       }
 
       const orderRecord = mapPackageOrderRow(createdRow);
@@ -1088,7 +1515,7 @@ export function createApiApp(options: ApiAppOptions = {}) {
         const ledgerStatus: PaymentStatus =
           paymentMethod === 'bank_transfer' && uploadedReceiptPath ? 'pending_verification' : 'unpaid';
         const { error: payInsErr } = await admin.from('payments').insert({
-          id: `pay-${Date.now()}-${rand4}`,
+          id: `pay-${randomHex(16)}`,
           booking_id: null,
           package_order_id: orderId,
           user_id: callerAuth?.user.id || null,
@@ -1110,7 +1537,8 @@ export function createApiApp(options: ApiAppOptions = {}) {
           if (uploadedReceiptPath) {
             await admin.storage.from('ertah-receipts').remove([uploadedReceiptPath]).catch(() => undefined);
           }
-          return c.json({ error: `تعذر حفظ سجل الدفع للطلب: ${payInsErr.message}` }, 500);
+          await releaseSlot();
+          return c.json({ error: `تعذر حفظ سجل الدفع للطلب.` }, 500);
         }
       }
 
@@ -1125,7 +1553,7 @@ export function createApiApp(options: ApiAppOptions = {}) {
           .maybeSingle();
 
         if (bankErr) {
-          console.error('Bank details read error:', bankErr.message);
+          console.error('Bank details read error:', bankErr.code || 'unknown');
         }
 
         bankDetails = {
@@ -1140,7 +1568,7 @@ export function createApiApp(options: ApiAppOptions = {}) {
           const tokenHash = await sha256Hex(receiptUploadToken);
           const expiresAt = new Date(Date.now() + 48 * 60 * 60 * 1000).toISOString();
           const { error: tokInsErr } = await admin.from('package_order_tokens').insert({
-            id: `pot-${Date.now()}-${rand4}`,
+            id: `pot-${randomHex(16)}`,
             order_id: orderId,
             token_hash: tokenHash,
             expires_at: expiresAt,
@@ -1148,9 +1576,10 @@ export function createApiApp(options: ApiAppOptions = {}) {
           if (tokInsErr) {
             await admin.from('payments').delete().eq('package_order_id', orderId);
             await admin.from('package_orders').delete().eq('id', orderId);
+            await releaseSlot();
             return c.json(
               {
-                error: `تعذر إصدار رمز رفع الإيصال للطلب: ${tokInsErr.message}`,
+                error: `تعذر إصدار رمز رفع الإيصال للطلب.`,
               },
               500
             );
@@ -1191,7 +1620,7 @@ export function createApiApp(options: ApiAppOptions = {}) {
         const targetUid = adminRoleRows?.[0]?.uid || callerAuth?.user.id;
         if (targetUid) {
           await admin.from('notifications').insert({
-            id: `ntf-${Date.now()}-${rand4}`,
+            id: `ntf-${randomHex(16)}`,
             target_role: 'admin',
             user_id: targetUid,
             created_by: callerAuth?.user.id || 'guest',
@@ -1219,7 +1648,7 @@ export function createApiApp(options: ApiAppOptions = {}) {
     } catch (err) {
       return c.json(
         {
-          error: err instanceof Error ? err.message : 'حدث خطأ غير متوقع أثناء إنشاء الطلب.',
+          error: safePublicError(err, 'حدث خطأ غير متوقع أثناء إنشاء الطلب.'),
         },
         500
       );
@@ -1235,7 +1664,7 @@ export function createApiApp(options: ApiAppOptions = {}) {
         return c.json({ error: 'إعدادات Supabase غير مكتملة.' }, 503);
       }
 
-      const body = await readJsonBody(c);
+      const body = await readJsonBody(c, MAX_UPLOAD_JSON_BODY_BYTES);
       const orderId = String(body.orderId || '').trim();
       const uploadToken = String(body.receiptUploadToken || '').trim();
       const bankName = String(body.bankName || '').trim().slice(0, 120);
@@ -1253,6 +1682,27 @@ export function createApiApp(options: ApiAppOptions = {}) {
         );
       }
 
+      if (orderId.length > 100 || uploadToken.length > 200) {
+        return c.json({ error: 'بيانات رفع الإيصال غير صالحة.' }, 400);
+      }
+      const ipLimited = await enforceRateLimit(
+        c,
+        admin,
+        'order_receipt_ip',
+        getClientIp(c),
+        20
+      );
+      if (ipLimited) return ipLimited;
+      const orderLimited = await enforceRateLimit(
+        c,
+        admin,
+        'order_receipt_order',
+        orderId,
+        10
+      );
+      if (orderLimited) return orderLimited;
+
+      const callerAuthEarly = await authenticateRequest(c, env);
       const parsedReceipt = parseDataUrl(receiptDataUrl);
       const { data: orderRow, error: orderErr } = await admin
         .from('package_orders')
@@ -1261,20 +1711,11 @@ export function createApiApp(options: ApiAppOptions = {}) {
         .maybeSingle();
 
       if (orderErr || !orderRow) {
-        return c.json({ error: 'الطلب غير موجود.' }, 404);
-      }
-      if (orderRow.payment_method !== 'bank_transfer') {
-        return c.json({ error: 'طريقة الدفع لهذا الطلب ليست تحويلاً بنكياً.' }, 400);
-      }
-      if (orderRow.status === 'cancelled' || orderRow.status === 'rejected') {
-        return c.json({ error: 'لا يمكن رفع إيصال لطلب ملغى أو مرفوض.' }, 400);
-      }
-      if (orderRow.payment_status === 'paid') {
-        return c.json({ error: 'تم سداد وإقفال المدفوعات لهذا الطلب مسبقاً.' }, 400);
+        return c.json({ error: 'بيانات رفع الإيصال غير صالحة.' }, 403);
       }
 
-      const callerAuth = await authenticateRequest(c, env);
-      const isAdminCaller = callerAuth ? await verifyAdminCaller(env, callerAuth.user) : false;
+      const callerAuth = callerAuthEarly;
+      const isAdminCaller = callerAuth ? await verifyAdminCaller(env, callerAuth.user, 'manager') : false;
       const isOwner = Boolean(
         callerAuth && orderRow.user_id && orderRow.user_id === callerAuth.user.id
       );
@@ -1314,6 +1755,23 @@ export function createApiApp(options: ApiAppOptions = {}) {
           .eq('used_at', claimedToken.claimIso);
       };
 
+      if (orderRow.payment_method !== 'bank_transfer') {
+        await releaseClaimedToken();
+        return c.json({ error: 'طريقة الدفع لهذا الطلب ليست تحويلاً بنكياً.' }, 400);
+      }
+      if (
+        orderRow.status === 'cancelled' ||
+        orderRow.status === 'rejected' ||
+        orderRow.status === 'completed'
+      ) {
+        await releaseClaimedToken();
+        return c.json({ error: 'لا يمكن رفع إيصال لهذا الطلب في حالته الحالية.' }, 400);
+      }
+      if (orderRow.payment_status === 'paid') {
+        await releaseClaimedToken();
+        return c.json({ error: 'تم سداد وإقفال المدفوعات لهذا الطلب مسبقاً.' }, 400);
+      }
+
       const ext =
         parsedReceipt.mime === 'image/png'
           ? 'png'
@@ -1331,7 +1789,7 @@ export function createApiApp(options: ApiAppOptions = {}) {
 
       if (uploadErr) {
         await releaseClaimedToken();
-        return c.json({ error: `تعذر رفع صورة الإيصال: ${uploadErr.message}` }, 400);
+        return c.json({ error: `تعذر رفع صورة الإيصال.` }, 400);
       }
 
       const hasDeposit = Number(orderRow.deposit_required || 0) > 0;
@@ -1351,13 +1809,19 @@ export function createApiApp(options: ApiAppOptions = {}) {
             : orderRow.deposit_status || 'not_required',
         })
         .eq('id', orderId)
+        .eq('status', orderRow.status)
+        .eq('payment_status', orderRow.payment_status)
+        .eq('updated_at', orderRow.updated_at)
         .select('*')
-        .single();
+        .maybeSingle();
 
       if (updErr || !updatedOrder) {
         await admin.storage.from('ertah-receipts').remove([storagePath]).catch(() => undefined);
         await releaseClaimedToken();
-        return c.json({ error: updErr?.message || 'تعذر تحديث بيانات الإيصال للطلب.' }, 400);
+        return c.json(
+          { error: 'تغيّرت حالة الطلب أثناء الرفع. حدّث الصفحة وحاول مرة أخرى.' },
+          409
+        );
       }
 
       const targetKind: PaymentKind = depositNotYetConfirmed
@@ -1371,8 +1835,9 @@ export function createApiApp(options: ApiAppOptions = {}) {
 
       const { data: existingOpenPay, error: openPayErr } = await admin
         .from('payments')
-        .select('id, status')
+        .select('id, status, receipt_path')
         .eq('package_order_id', orderId)
+        .eq('payment_kind', targetKind)
         .in('status', ['unpaid', 'pending_verification'])
         .order('created_at', { ascending: false })
         .limit(1)
@@ -1389,10 +1854,11 @@ export function createApiApp(options: ApiAppOptions = {}) {
             payment_status: orderRow.payment_status,
             deposit_status: orderRow.deposit_status,
           })
-          .eq('id', orderId);
+          .eq('id', orderId)
+          .eq('receipt_path', storagePath);
         await admin.storage.from('ertah-receipts').remove([storagePath]).catch(() => undefined);
         await releaseClaimedToken();
-        return c.json({ error: `تعذر قراءة سجل الدفعات: ${openPayErr.message}` }, 500);
+        return c.json({ error: `تعذر قراءة سجل الدفعات.` }, 500);
       }
 
       if (existingOpenPay) {
@@ -1406,7 +1872,8 @@ export function createApiApp(options: ApiAppOptions = {}) {
             transfer_ref: transferRef,
             review_notes: '',
           })
-          .eq('id', existingOpenPay.id);
+          .eq('id', existingOpenPay.id)
+          .in('status', ['unpaid', 'pending_verification']);
         if (payUpdErr) {
           await admin
             .from('package_orders')
@@ -1421,11 +1888,11 @@ export function createApiApp(options: ApiAppOptions = {}) {
             .eq('id', orderId);
           await admin.storage.from('ertah-receipts').remove([storagePath]).catch(() => undefined);
           await releaseClaimedToken();
-          return c.json({ error: `تعذر تحديث سجل الدفعات: ${payUpdErr.message}` }, 500);
+          return c.json({ error: `تعذر تحديث سجل الدفعات.` }, 500);
         }
       } else {
         const { error: payInsErr } = await admin.from('payments').insert({
-          id: `pay-${Date.now()}-${Math.floor(1000 + Math.random() * 9000)}`,
+          id: `pay-${randomHex(16)}`,
           booking_id: null,
           package_order_id: orderId,
           user_id: orderRow.user_id || null,
@@ -1456,17 +1923,24 @@ export function createApiApp(options: ApiAppOptions = {}) {
             .eq('id', orderId);
           await admin.storage.from('ertah-receipts').remove([storagePath]).catch(() => undefined);
           await releaseClaimedToken();
-          return c.json({ error: `تعذر حفظ سجل الدفع: ${payInsErr.message}` }, 500);
+          return c.json({ error: `تعذر حفظ سجل الدفع.` }, 500);
         }
       }
 
+      const oldReceiptPath = String(orderRow.receipt_path || '');
+      if (oldReceiptPath && oldReceiptPath !== storagePath) {
+        await admin.storage
+          .from('ertah-receipts')
+          .remove([oldReceiptPath])
+          .catch(() => undefined);
+      }
       return c.json({
         ok: true,
         receiptPath: storagePath,
         order: mapPackageOrderRow(updatedOrder),
       });
     } catch (err) {
-      return c.json({ error: err instanceof Error ? err.message : 'تعذر رفع الإيصال' }, 400);
+      return c.json({ error: safePublicError(err, 'تعذر رفع الإيصال') }, 400);
     }
   });
 
@@ -1482,18 +1956,20 @@ export function createApiApp(options: ApiAppOptions = {}) {
       if (!admin) {
         return c.json({ error: 'إعدادات Supabase غير مكتملة.' }, 503);
       }
+      const { limit, offset } = parsePagination(c);
       const { data, error } = await admin
         .from('package_orders')
         .select('*')
         .eq('user_id', auth.user.id)
-        .order('created_at', { ascending: false });
+        .order('created_at', { ascending: false })
+        .range(offset, offset + limit - 1);
 
       if (error) {
-        return c.json({ error: error.message }, 400);
+        return c.json({ error: safePublicError(error, 'تعذر إتمام الطلب.') }, 400);
       }
       return c.json({ orders: (data || []).map(mapPackageOrderRow) });
     } catch (err) {
-      return c.json({ error: err instanceof Error ? err.message : 'تعذر تحميل الطلبات' }, 500);
+      return c.json({ error: safePublicError(err, 'تعذر تحميل الطلبات') }, 500);
     }
   });
 
@@ -1502,7 +1978,8 @@ export function createApiApp(options: ApiAppOptions = {}) {
     try {
       const env = getEnv(c);
       const auth = await authenticateRequest(c, env);
-      if (!auth || !(await verifyAdminCaller(env, auth.user))) {
+      const caller = auth ? await resolveAdminCaller(env, auth.user) : null;
+      if (!auth || !hasAdminRole(caller?.role, 'staff')) {
         return c.json({ error: 'صلاحية الإدارة مطلوبة.' }, 403);
       }
       const admin = getSupabaseAdmin(env);
@@ -1510,17 +1987,33 @@ export function createApiApp(options: ApiAppOptions = {}) {
         return c.json({ error: 'إعدادات Supabase غير مكتملة.' }, 503);
       }
 
+      const { limit, offset } = parsePagination(c);
       const { data, error } = await admin
         .from('package_orders')
         .select('*')
-        .order('created_at', { ascending: false });
+        .order('created_at', { ascending: false })
+        .range(offset, offset + limit - 1);
 
       if (error) {
-        return c.json({ error: error.message }, 400);
+        return c.json({ error: safePublicError(error, 'تعذر إتمام الطلب.') }, 400);
       }
-      return c.json({ orders: (data || []).map(mapPackageOrderRow) });
+      const isManager = hasAdminRole(caller?.role, 'manager');
+      return c.json({
+        orders: (data || []).map((row) => {
+          const order = mapPackageOrderRow(row);
+          if (!isManager) {
+            order.receiptPath = '';
+            order.adminNotes = '';
+            order.emailError = '';
+            order.bankName = '';
+            order.accountHolder = '';
+            order.transferRef = '';
+          }
+          return order;
+        }),
+      });
     } catch (err) {
-      return c.json({ error: err instanceof Error ? err.message : 'تعذر تحميل الطلبات' }, 500);
+      return c.json({ error: safePublicError(err, 'تعذر تحميل الطلبات') }, 500);
     }
   });
 
@@ -1529,7 +2022,7 @@ export function createApiApp(options: ApiAppOptions = {}) {
     try {
       const env = getEnv(c);
       const auth = await authenticateRequest(c, env);
-      if (!auth || !(await verifyAdminCaller(env, auth.user))) {
+      if (!auth || !(await verifyAdminCaller(env, auth.user, 'manager'))) {
         return c.json({ error: 'صلاحية الإدارة مطلوبة.' }, 403);
       }
       const admin = getSupabaseAdmin(env);
@@ -1556,11 +2049,40 @@ export function createApiApp(options: ApiAppOptions = {}) {
           400
         );
       }
-      const patch: Record<string, unknown> = {};
+      if (
+        body.status !== undefined &&
+        (typeof body.status !== 'string' ||
+          !allowedStatuses.includes(body.status as PackageOrderStatus))
+      ) {
+        return c.json({ error: 'حالة الطلب غير صالحة.' }, 400);
+      }
+      const { data: currentOrder } = await admin
+        .from('package_orders')
+        .select('status, updated_at')
+        .eq('id', id)
+        .maybeSingle();
+      if (!currentOrder) {
+        return c.json({ error: 'الطلب غير موجود.' }, 404);
+      }
+      const transitions: Record<string, PackageOrderStatus[]> = {
+        new_pending_review: ['approved', 'rejected', 'cancelled'],
+        approved: ['in_progress', 'completed', 'cancelled'],
+        in_progress: ['completed', 'cancelled'],
+        completed: [],
+        rejected: [],
+        cancelled: [],
+      };
       if (
         typeof body.status === 'string' &&
-        allowedStatuses.includes(body.status as PackageOrderStatus)
+        body.status !== currentOrder.status &&
+        !(transitions[String(currentOrder.status)] || []).includes(
+          body.status as PackageOrderStatus
+        )
       ) {
+        return c.json({ error: 'انتقال حالة الطلب غير مسموح.' }, 409);
+      }
+      const patch: Record<string, unknown> = {};
+      if (typeof body.status === 'string') {
         patch.status = body.status;
       }
       if (body.adminNotes !== undefined) {
@@ -1575,15 +2097,16 @@ export function createApiApp(options: ApiAppOptions = {}) {
         .from('package_orders')
         .update(patch)
         .eq('id', id)
+        .eq('updated_at', currentOrder.updated_at)
         .select('*')
-        .single();
+        .maybeSingle();
 
       if (error || !data) {
-        return c.json({ error: error?.message || 'تعذر تحديث الطلب.' }, 400);
+        return c.json({ error: 'تعذر تحديث الطلب.' }, 400);
       }
 
       await admin.from('audit_logs').insert({
-        id: `log-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        id: `log-${randomHex(16)}`,
         actor_uid: auth.user.id,
         actor_email: auth.user.email || 'admin',
         action: 'update_package_order',
@@ -1594,7 +2117,7 @@ export function createApiApp(options: ApiAppOptions = {}) {
 
       return c.json({ order: mapPackageOrderRow(data) });
     } catch (err) {
-      return c.json({ error: err instanceof Error ? err.message : 'تعذر تحديث الطلب' }, 500);
+      return c.json({ error: safePublicError(err, 'تعذر تحديث الطلب') }, 500);
     }
   });
 
@@ -1613,7 +2136,7 @@ export function createApiApp(options: ApiAppOptions = {}) {
 
       const id = String(c.req.param('id') || '').trim();
       const targetType = c.req.query('targetType') === 'booking' ? 'booking' : 'package_order';
-      const isAdmin = await verifyAdminCaller(env, auth.user);
+      const isAdmin = await verifyAdminCaller(env, auth.user, 'manager');
 
       if (!isAdmin) {
         const table = targetType === 'booking' ? 'bookings' : 'package_orders';
@@ -1628,19 +2151,21 @@ export function createApiApp(options: ApiAppOptions = {}) {
       }
 
       const col = targetType === 'booking' ? 'booking_id' : 'package_order_id';
+      const { limit, offset } = parsePagination(c);
       const { data: payRows, error } = await admin
         .from('payments')
         .select('*')
         .eq(col, id)
-        .order('created_at', { ascending: false });
+        .order('created_at', { ascending: false })
+        .range(offset, offset + limit - 1);
 
       if (error) {
-        return c.json({ error: error.message }, 400);
+        return c.json({ error: safePublicError(error, 'تعذر إتمام الطلب.') }, 400);
       }
 
       return c.json({ payments: (payRows || []).map(mapPaymentRow) });
     } catch (err) {
-      return c.json({ error: err instanceof Error ? err.message : 'تعذر تحميل سجل الدفعات' }, 500);
+      return c.json({ error: safePublicError(err, 'تعذر تحميل سجل الدفعات') }, 500);
     }
   });
 
@@ -1649,7 +2174,7 @@ export function createApiApp(options: ApiAppOptions = {}) {
     try {
       const env = getEnv(c);
       const auth = await authenticateRequest(c, env);
-      if (!auth || !(await verifyAdminCaller(env, auth.user))) {
+      if (!auth || !(await verifyAdminCaller(env, auth.user, 'manager'))) {
         return c.json({ error: 'صلاحية الإدارة مطلوبة.' }, 403);
       }
       const admin = getSupabaseAdmin(env);
@@ -1661,19 +2186,21 @@ export function createApiApp(options: ApiAppOptions = {}) {
       const targetType = c.req.query('targetType') === 'booking' ? 'booking' : 'package_order';
       const col = targetType === 'booking' ? 'booking_id' : 'package_order_id';
 
+      const { limit, offset } = parsePagination(c);
       const { data, error } = await admin
         .from('payments')
         .select('*')
         .eq(col, id)
-        .order('created_at', { ascending: false });
+        .order('created_at', { ascending: false })
+        .range(offset, offset + limit - 1);
 
       if (error) {
-        return c.json({ error: error.message }, 400);
+        return c.json({ error: safePublicError(error, 'تعذر إتمام الطلب.') }, 400);
       }
 
       return c.json({ payments: (data || []).map(mapPaymentRow) });
     } catch (err) {
-      return c.json({ error: err instanceof Error ? err.message : 'تعذر تحميل سجل الدفعات' }, 500);
+      return c.json({ error: safePublicError(err, 'تعذر تحميل سجل الدفعات') }, 500);
     }
   });
 
@@ -1682,7 +2209,7 @@ export function createApiApp(options: ApiAppOptions = {}) {
     try {
       const env = getEnv(c);
       const auth = await authenticateRequest(c, env);
-      if (!auth || !(await verifyAdminCaller(env, auth.user))) {
+      if (!auth || !(await verifyAdminCaller(env, auth.user, 'manager'))) {
         return c.json({ error: 'صلاحية الإدارة مطلوبة.' }, 403);
       }
       const admin = getSupabaseAdmin(env);
@@ -1712,6 +2239,34 @@ export function createApiApp(options: ApiAppOptions = {}) {
           : null;
       const notes = String(body.notes || '').slice(0, 600);
       const actorEmail = auth.user.email || auth.user.id;
+      if (
+        amount !== null &&
+        (!Number.isFinite(amount) || amount <= 0 || amount > 1000000)
+      ) {
+        return c.json({ error: 'مبلغ الدفعة غير صحيح.' }, 400);
+      }
+      const idempotencyKey = String(
+        body.idempotencyKey || c.req.header('idempotency-key') || ''
+      )
+        .trim()
+        .slice(0, 160);
+      if (idempotencyKey) {
+        const { error: claimErr } = await admin
+          .from('financial_action_idempotency')
+          .insert({
+            idempotency_key: `${auth.user.id}:${idempotencyKey}`,
+            actor_uid: auth.user.id,
+            target_type: targetType,
+            target_id: id,
+            action,
+          });
+        if (claimErr?.code === '23505') {
+          return c.json({ ok: true, skippedDuplicate: true });
+        }
+        if (claimErr) {
+          return c.json({ error: 'تعذر التحقق من تكرار العملية المالية.' }, 503);
+        }
+      }
 
       // Primary atomic execution via PostgreSQL RPC `admin_process_ertah_payment`
       const { data: rpcRes, error: rpcErr } = await admin.rpc('admin_process_ertah_payment', {
@@ -1726,76 +2281,16 @@ export function createApiApp(options: ApiAppOptions = {}) {
       });
 
       if (rpcErr) {
-        if (
-          rpcErr.message.includes('admin_process_ertah_payment') &&
-          rpcErr.message.includes('does not exist')
-        ) {
-          const table = targetType === 'booking' ? 'bookings' : 'package_orders';
-          const col = targetType === 'booking' ? 'booking_id' : 'package_order_id';
-          const [{ data: parentRow }, { data: payRows }] = await Promise.all([
-            admin.from(table).select('*').eq('id', id).maybeSingle(),
-            admin.from('payments').select('*').eq(col, id).order('created_at', { ascending: true }),
-          ]);
-          if (!parentRow) {
-            return c.json({ error: 'السجل غير موجود.' }, 404);
-          }
-          const existingPayments = (payRows || []).map(mapPaymentRow);
-          const ledgerOutcome = applyAdminLedgerAction({
-            targetType,
-            targetId: id,
-            userId: parentRow.user_id || null,
-            totalAmount: Number(parentRow.total_amount || 0),
-            depositRequired: Number(parentRow.deposit_required || 0),
-            depositStatus: (parentRow.deposit_status || 'not_required') as DepositStatus,
-            paymentMethod: parentRow.payment_method === 'bank_transfer' ? 'bank_transfer' : 'cash',
-            action,
-            payments: existingPayments,
-            paymentId: paymentId || undefined,
-            method,
-            amount: amount ?? undefined,
-            notes,
-            actorEmail,
-          });
-
-          for (const p of ledgerOutcome.updatedPayments) {
-            const { error: payUpdErr } = await admin.from('payments').upsert({
-              id: p.id,
-              booking_id: p.bookingId ?? null,
-              package_order_id: p.packageOrderId ?? null,
-              user_id: p.userId ?? null,
-              method: p.method,
-              payment_kind: p.paymentKind,
-              amount: p.amount,
-              status: p.status,
-              receipt_path: p.receiptPath || '',
-              bank_name: p.bankName || '',
-              account_holder: p.accountHolder || '',
-              transfer_ref: p.transferRef || '',
-              notes: p.notes || '',
-              review_notes: p.reviewNotes || '',
-              verified_by: p.verifiedBy || '',
-              paid_at: p.paidAt || null,
-            });
-            if (payUpdErr) {
-              throw new Error(`تعذر تحديث سجل الدفعات: ${payUpdErr.message}`);
-            }
-          }
-
-          const { error: parentUpdErr } = await admin
-            .from(table)
-            .update({
-              paid_amount: ledgerOutcome.aggregate.paidAmount,
-              remaining_amount: ledgerOutcome.aggregate.remainingAmount,
-              deposit_status: ledgerOutcome.aggregate.depositStatus,
-              payment_status: ledgerOutcome.aggregate.paymentStatus,
-            })
-            .eq('id', id);
-          if (parentUpdErr) {
-            throw new Error(`تعذر تحديث ملخص المدفوعات على الطلب: ${parentUpdErr.message}`);
-          }
-        } else {
-          return c.json({ error: rpcErr.message }, 400);
+        if (idempotencyKey) {
+          await admin
+            .from('financial_action_idempotency')
+            .delete()
+            .eq('idempotency_key', `${auth.user.id}:${idempotencyKey}`);
         }
+        return c.json(
+          { error: safePublicError(rpcErr, 'تعذر تنفيذ العملية المالية.') },
+          400
+        );
       }
 
       const table = targetType === 'booking' ? 'bookings' : 'package_orders';
@@ -1829,7 +2324,7 @@ export function createApiApp(options: ApiAppOptions = {}) {
         };
         try {
           await admin.from('notifications').insert({
-            id: `ntf-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+            id: `ntf-${crypto.randomUUID()}`,
             target_role: 'user',
             user_id: updatedParent.user_id,
             created_by: auth.user.id,
@@ -1857,7 +2352,7 @@ export function createApiApp(options: ApiAppOptions = {}) {
     } catch (err) {
       return c.json(
         {
-          error: err instanceof Error ? err.message : 'تعذر تنفيذ العملية المالية.',
+          error: safePublicError(err, 'تعذر تنفيذ العملية المالية.'),
         },
         400
       );
@@ -1869,7 +2364,7 @@ export function createApiApp(options: ApiAppOptions = {}) {
     try {
       const env = getEnv(c);
       const auth = await authenticateRequest(c, env);
-      if (!auth || !(await verifyAdminCaller(env, auth.user))) {
+      if (!auth || !(await verifyAdminCaller(env, auth.user, 'manager'))) {
         return c.json({ error: 'صلاحية الإدارة مطلوبة.' }, 403);
       }
       const admin = getSupabaseAdmin(env);
@@ -1878,6 +2373,14 @@ export function createApiApp(options: ApiAppOptions = {}) {
       }
 
       const id = String(c.req.param('id') || '').trim();
+      const limited = await enforceRateLimit(
+        c,
+        admin,
+        'resend_order_email',
+        `${auth.user.id}:${id}`,
+        5
+      );
+      if (limited) return limited;
       const { data, error } = await admin
         .from('package_orders')
         .select('*')
@@ -1903,7 +2406,7 @@ export function createApiApp(options: ApiAppOptions = {}) {
         skippedDuplicate: Boolean(outcome.skippedDuplicate),
       });
     } catch (err) {
-      return c.json({ error: err instanceof Error ? err.message : 'تعذر إعادة الإرسال' }, 500);
+      return c.json({ error: safePublicError(err, 'تعذر إعادة الإرسال') }, 500);
     }
   });
 
@@ -1917,16 +2420,24 @@ export function createApiApp(options: ApiAppOptions = {}) {
       }
       const admin = getSupabaseAdmin(env);
       if (!admin) {
-        return c.json({ ok: false, skipped: true });
+        return c.json({ ok: false, error: 'إعدادات الخادم غير مكتملة.' }, 503);
       }
+      const limited = await enforceRateLimit(
+        c,
+        admin,
+        'booking_notification_event',
+        auth.user.id,
+        20
+      );
+      if (limited) return limited;
       const body = await readJsonBody(c);
       const eventType = String(body.eventType || '').trim();
       const bookingId = String(body.bookingId || '').trim();
-      if (!bookingId) {
-        return c.json({ error: 'معرف الحجز مفقود.' }, 400);
+      if (!bookingId || bookingId.length > 100) {
+        return c.json({ error: 'معرف الحجز مفقود أو غير صالح.' }, 400);
       }
 
-      const isAdminCaller = await verifyAdminCaller(env, auth.user);
+      const isAdminCaller = await verifyAdminCaller(env, auth.user, 'staff');
       const { data: booking } = await admin
         .from('bookings')
         .select('*')
@@ -1965,6 +2476,44 @@ export function createApiApp(options: ApiAppOptions = {}) {
       if (!subject) {
         return c.json({ error: 'نوع الإشعار غير مدعوم.' }, 400);
       }
+      const eventMatchesState =
+        (eventType === 'new_booking' &&
+          ['new', 'pending_review', 'pending_confirmation'].includes(booking.status)) ||
+        (eventType === 'new_bank_transfer' &&
+          booking.payment_status === 'pending_verification') ||
+        (eventType === 'booking_confirmed' && booking.status === 'confirmed') ||
+        (eventType === 'booking_cancelled' && booking.status === 'cancelled');
+      if (!eventMatchesState) {
+        return c.json({ error: 'حالة الحجز لا تطابق نوع الإشعار.' }, 409);
+      }
+
+      const idempotencyKey = await sha256Hex(
+        [
+          booking.id,
+          eventType,
+          booking.status,
+          booking.payment_status,
+          booking.updated_at || booking.created_at || '',
+        ].join(':')
+      );
+      const claimId = `eml-event-${idempotencyKey.slice(0, 32)}`;
+      const { error: claimErr } = await admin.from('email_notifications').insert({
+        id: claimId,
+        idempotency_key: idempotencyKey,
+        order_id: String(booking.id),
+        order_number: String(booking.reference_number),
+        notification_type: eventType,
+        recipient_email: cfg.recipientEmail,
+        subject,
+        provider: cfg.provider,
+        status: 'sending',
+      });
+      if (claimErr) {
+        if (claimErr.code === '23505') {
+          return c.json({ ok: true, skippedDuplicate: true });
+        }
+        return c.json({ ok: false, error: 'تعذر تسجيل إشعار البريد.' }, 503);
+      }
 
       const adminUrl = `${getAppOrigin(c, env, defaultPort)}/admin/bookings`;
       const cityName = booking.city === 'makkah' ? 'مكة المكرمة' : 'جدة';
@@ -1989,31 +2538,41 @@ export function createApiApp(options: ApiAppOptions = {}) {
         adminUrl,
       });
 
-      const result = await sendEmailMessage(
-        cfg,
-        {
-          to: cfg.recipientEmail,
-          subject,
-          html,
-          text: `${subject}\nالمرجع: ${booking.reference_number}\nالعميل: ${booking.customer_name}\nالجوال: ${booking.customer_phone}\nالقاعة: ${booking.hall_name}`,
-          adminUrl,
-        },
-        env,
-        smtpAdapter
-      );
+      let result;
+      try {
+        result = await sendEmailMessage(
+          cfg,
+          {
+            to: cfg.recipientEmail,
+            subject,
+            html,
+            text: `${subject}\nالمرجع: ${booking.reference_number}\nالعميل: ${booking.customer_name}\nالجوال: ${booking.customer_phone}\nالقاعة: ${booking.hall_name}`,
+            adminUrl,
+          },
+          env,
+          smtpAdapter
+        );
+      } catch (sendErr) {
+        await admin
+          .from('email_notifications')
+          .update({
+            status: 'failed',
+            error_message: safePublicError(sendErr, 'تعذر إرسال البريد الإلكتروني'),
+          })
+          .eq('id', claimId);
+        throw sendErr;
+      }
 
       const sentAt = new Date().toISOString();
-      await recordEmailNotification(admin, {
-        orderId: String(booking.id),
-        orderNumber: String(booking.reference_number),
-        notificationType: eventType,
-        recipientEmail: cfg.recipientEmail,
-        subject,
-        provider: cfg.provider,
-        status: 'accepted',
-        providerMessageId: result.messageId || '',
-        sentAt,
-      });
+      await admin
+        .from('email_notifications')
+        .update({
+          status: 'accepted',
+          provider_message_id: result.messageId || '',
+          sent_at: sentAt,
+          error_message: '',
+        })
+        .eq('id', claimId);
       await updateEmailSettingsRuntimeStatus(admin, {
         lastSentAt: sentAt,
         lastSentMessageId: result.messageId || '',
@@ -2024,7 +2583,7 @@ export function createApiApp(options: ApiAppOptions = {}) {
 
       return c.json({ ok: true, messageId: result.messageId || '' });
     } catch (err) {
-      return c.json({ ok: false, error: err instanceof Error ? err.message : 'تعذر الإرسال' }, 400);
+      return c.json({ ok: false, error: safePublicError(err, 'تعذر الإرسال') }, 400);
     }
   });
 
@@ -2033,7 +2592,7 @@ export function createApiApp(options: ApiAppOptions = {}) {
     try {
       const env = getEnv(c);
       const auth = await authenticateRequest(c, env);
-      if (!auth || !(await verifyAdminCaller(env, auth.user))) {
+      if (!auth || !(await verifyAdminCaller(env, auth.user, 'super_admin'))) {
         return c.json({ error: 'صلاحية الإدارة مطلوبة.' }, 403);
       }
       const admin = getSupabaseAdmin(env);
@@ -2041,7 +2600,7 @@ export function createApiApp(options: ApiAppOptions = {}) {
       return c.json({ settings: toPublicEmailSettingsView(cfg) });
     } catch (err) {
       return c.json(
-        { error: err instanceof Error ? err.message : 'تعذر قراءة إعدادات البريد' },
+        { error: safePublicError(err, 'تعذر قراءة إعدادات البريد') },
         500
       );
     }
@@ -2052,7 +2611,7 @@ export function createApiApp(options: ApiAppOptions = {}) {
     try {
       const env = getEnv(c);
       const auth = await authenticateRequest(c, env);
-      if (!auth || !(await verifyAdminCaller(env, auth.user))) {
+      if (!auth || !(await verifyAdminCaller(env, auth.user, 'super_admin'))) {
         return c.json({ error: 'صلاحية الإدارة مطلوبة.' }, 403);
       }
       const admin = getSupabaseAdmin(env);
@@ -2063,14 +2622,21 @@ export function createApiApp(options: ApiAppOptions = {}) {
       const b = await readJsonBody(c);
       const provider = b.provider === 'smtp' ? 'smtp' : 'resend';
       const recipientEmail = String(b.recipientEmail || DEFAULT_RECIPIENT_EMAIL).trim();
-      if (!recipientEmail || !recipientEmail.includes('@')) {
+      if (!isValidEmailAddress(recipientEmail)) {
         return c.json({ error: 'يرجى إدخال بريد إلكتروني مستلم صحيح.' }, 400);
       }
 
-      const senderEmail = String(b.senderEmail || '').trim();
-      const fromName = String(b.fromName || DEFAULT_FROM_NAME).trim() || DEFAULT_FROM_NAME;
-      const replyTo = String(b.replyTo || '').trim();
-      if (replyTo && !replyTo.includes('@')) {
+      const senderEmail = String(b.senderEmail || '').trim().slice(0, 254);
+      if (senderEmail && !isValidEmailAddress(senderEmail)) {
+        return c.json({ error: 'بريد المرسل غير صالح.' }, 400);
+      }
+      const fromName =
+        String(b.fromName || DEFAULT_FROM_NAME)
+          .replace(/[\r\n<>"]/g, '')
+          .trim()
+          .slice(0, 80) || DEFAULT_FROM_NAME;
+      const replyTo = String(b.replyTo || '').trim().slice(0, 254);
+      if (replyTo && !isValidEmailAddress(replyTo)) {
         return c.json({ error: 'بريد الرد (Reply-To) غير صالح.' }, 400);
       }
 
@@ -2079,7 +2645,11 @@ export function createApiApp(options: ApiAppOptions = {}) {
         : extractDomainFromAddress(senderEmail);
       const sendingDomain = String(b.sendingDomain || derivedDomain || '')
         .trim()
-        .toLowerCase();
+        .toLowerCase()
+        .slice(0, 253);
+      if (sendingDomain && !isValidDomainName(sendingDomain)) {
+        return c.json({ error: 'نطاق الإرسال غير صالح.' }, 400);
+      }
 
       if (provider === 'resend' && senderEmail) {
         const senderDom = extractDomainFromAddress(senderEmail);
@@ -2112,10 +2682,11 @@ export function createApiApp(options: ApiAppOptions = {}) {
         connection_status:
           !currentCfg.resendApiKey && provider === 'resend' ? 'needs_setup' : undefined,
         webhooks_enabled: Boolean(b.webhooksEnabled),
-        smtp_host: String(b.smtpHost || '').trim(),
-        smtp_port: Math.max(1, Math.min(65535, Number(b.smtpPort) || 587)),
-        smtp_secure: Boolean(b.smtpSecure),
-        smtp_user: String(b.smtpUser || '').trim(),
+        // SMTP host/port/user are environment-only; clear legacy DB values.
+        smtp_host: '',
+        smtp_port: 587,
+        smtp_secure: false,
+        smtp_user: '',
         notifications_enabled: b.notificationsEnabled !== false,
         notification_preferences: prefs,
       };
@@ -2126,11 +2697,11 @@ export function createApiApp(options: ApiAppOptions = {}) {
 
       const { error } = await admin.from('email_settings').upsert(cleanPayload, { onConflict: 'id' });
       if (error) {
-        return c.json({ error: error.message }, 400);
+        return c.json({ error: safePublicError(error, 'تعذر إتمام الطلب.') }, 400);
       }
 
       await admin.from('audit_logs').insert({
-        id: `log-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        id: `log-${crypto.randomUUID()}`,
         actor_uid: auth.user.id,
         actor_email: auth.user.email || 'admin',
         action: 'update_email_settings',
@@ -2143,7 +2714,7 @@ export function createApiApp(options: ApiAppOptions = {}) {
       return c.json({ settings: toPublicEmailSettingsView(resolved) });
     } catch (err) {
       return c.json(
-        { error: err instanceof Error ? err.message : 'تعذر حفظ إعدادات البريد' },
+        { error: safePublicError(err, 'تعذر حفظ إعدادات البريد') },
         500
       );
     }
@@ -2154,7 +2725,7 @@ export function createApiApp(options: ApiAppOptions = {}) {
     try {
       const env = getEnv(c);
       const auth = await authenticateRequest(c, env);
-      if (!auth || !(await verifyAdminCaller(env, auth.user))) {
+      if (!auth || !(await verifyAdminCaller(env, auth.user, 'super_admin'))) {
         return c.json({ error: 'صلاحية الإدارة مطلوبة.' }, 403);
       }
       const admin = getSupabaseAdmin(env);
@@ -2167,13 +2738,13 @@ export function createApiApp(options: ApiAppOptions = {}) {
         .from('email_settings')
         .upsert({ id: 'main', notifications_enabled: enabled }, { onConflict: 'id' });
       if (error) {
-        return c.json({ error: error.message }, 400);
+        return c.json({ error: safePublicError(error, 'تعذر إتمام الطلب.') }, 400);
       }
       const resolved = await resolveEmailConfig(admin, env);
       return c.json({ settings: toPublicEmailSettingsView(resolved) });
     } catch (err) {
       return c.json(
-        { error: err instanceof Error ? err.message : 'تعذر تحديث حالة الإشعارات' },
+        { error: safePublicError(err, 'تعذر تحديث حالة الإشعارات') },
         500
       );
     }
@@ -2184,10 +2755,13 @@ export function createApiApp(options: ApiAppOptions = {}) {
     try {
       const env = getEnv(c);
       const auth = await authenticateRequest(c, env);
-      if (!auth || !(await verifyAdminCaller(env, auth.user))) {
+      if (!auth || !(await verifyAdminCaller(env, auth.user, 'super_admin'))) {
         return c.json({ error: 'صلاحية الإدارة مطلوبة.' }, 403);
       }
       const admin = getSupabaseAdmin(env);
+      if (!admin) return c.json({ error: 'إعدادات Supabase غير مكتملة.' }, 503);
+      const limited = await enforceRateLimit(c, admin, 'email_test', auth.user.id, 20);
+      if (limited) return limited;
       const cfg = await resolveEmailConfig(admin, env);
       const result = await testEmailConnection(cfg, admin, smtpAdapter);
       const updated = admin
@@ -2201,7 +2775,7 @@ export function createApiApp(options: ApiAppOptions = {}) {
       return c.json(
         {
           ok: false,
-          details: err instanceof Error ? err.message : 'فشل اختبار اتصال البريد',
+          details: safePublicError(err, 'فشل اختبار اتصال البريد'),
         },
         400
       );
@@ -2213,10 +2787,13 @@ export function createApiApp(options: ApiAppOptions = {}) {
     try {
       const env = getEnv(c);
       const auth = await authenticateRequest(c, env);
-      if (!auth || !(await verifyAdminCaller(env, auth.user))) {
+      if (!auth || !(await verifyAdminCaller(env, auth.user, 'super_admin'))) {
         return c.json({ error: 'صلاحية الإدارة مطلوبة.' }, 403);
       }
       const admin = getSupabaseAdmin(env);
+      if (!admin) return c.json({ error: 'إعدادات Supabase غير مكتملة.' }, 503);
+      const limited = await enforceRateLimit(c, admin, 'email_verify_domain', auth.user.id, 20);
+      if (limited) return limited;
       const cfg = await resolveEmailConfig(admin, env);
       const body = await readJsonBody(c);
       const explicitDomain = typeof body.domain === 'string' ? body.domain.trim() : undefined;
@@ -2229,7 +2806,7 @@ export function createApiApp(options: ApiAppOptions = {}) {
       return c.json(
         {
           ok: false,
-          details: err instanceof Error ? err.message : 'تعذر التحقق من نطاق الإرسال',
+          details: safePublicError(err, 'تعذر التحقق من نطاق الإرسال'),
         },
         500
       );
@@ -2241,7 +2818,7 @@ export function createApiApp(options: ApiAppOptions = {}) {
     try {
       const env = getEnv(c);
       const auth = await authenticateRequest(c, env);
-      if (!auth || !(await verifyAdminCaller(env, auth.user))) {
+      if (!auth || !(await verifyAdminCaller(env, auth.user, 'super_admin'))) {
         return c.json({ error: 'صلاحية الإدارة مطلوبة.' }, 403);
       }
       const admin = getSupabaseAdmin(env);
@@ -2254,7 +2831,7 @@ export function createApiApp(options: ApiAppOptions = {}) {
         .order('created_at', { ascending: false })
         .limit(100);
       if (error) {
-        return c.json({ error: error.message }, 400);
+        return c.json({ error: safePublicError(error, 'تعذر إتمام الطلب.') }, 400);
       }
       /* eslint-disable @typescript-eslint/no-explicit-any */
       const logs = (data || []).map((r: any) => ({
@@ -2277,7 +2854,7 @@ export function createApiApp(options: ApiAppOptions = {}) {
       /* eslint-enable @typescript-eslint/no-explicit-any */
       return c.json({ logs });
     } catch (err) {
-      return c.json({ error: err instanceof Error ? err.message : 'تعذر تحميل سجل الإشعارات' }, 500);
+      return c.json({ error: safePublicError(err, 'تعذر تحميل سجل الإشعارات') }, 500);
     }
   });
 
@@ -2286,10 +2863,13 @@ export function createApiApp(options: ApiAppOptions = {}) {
     const env = getEnv(c);
     try {
       const auth = await authenticateRequest(c, env);
-      if (!auth || !(await verifyAdminCaller(env, auth.user))) {
+      if (!auth || !(await verifyAdminCaller(env, auth.user, 'super_admin'))) {
         return c.json({ error: 'صلاحية الإدارة مطلوبة.' }, 403);
       }
       const admin = getSupabaseAdmin(env);
+      if (!admin) return c.json({ error: 'إعدادات Supabase غير مكتملة.' }, 503);
+      const limited = await enforceRateLimit(c, admin, 'email_send_test', auth.user.id, 10);
+      if (limited) return limited;
       const cfg = await resolveEmailConfig(admin, env);
       const targetEmail = cfg.recipientEmail || DEFAULT_RECIPIENT_EMAIL;
       const adminUrl = `${getAppOrigin(c, env, defaultPort)}/admin/email-settings`;
@@ -2342,7 +2922,7 @@ export function createApiApp(options: ApiAppOptions = {}) {
     } catch (err) {
       const admin = getSupabaseAdmin(env);
       const cfg = await resolveEmailConfig(admin, env);
-      const errMsg = err instanceof Error ? err.message : 'فشل إرسال الرسالة التجريبية';
+      const errMsg = safePublicError(err, 'فشل إرسال الرسالة التجريبية');
       await recordEmailNotification(admin, {
         orderId: '',
         orderNumber: 'TEST-EMAIL',
@@ -2372,13 +2952,15 @@ export function createApiApp(options: ApiAppOptions = {}) {
     try {
       const env = getEnv(c);
       const auth = await authenticateRequest(c, env);
-      if (!auth || !(await verifyAdminCaller(env, auth.user))) {
+      if (!auth || !(await verifyAdminCaller(env, auth.user, 'super_admin'))) {
         return c.json({ error: 'صلاحية الإدارة مطلوبة.' }, 403);
       }
       const admin = getSupabaseAdmin(env);
       if (!admin) {
         return c.json({ error: 'إعدادات Supabase غير مكتملة.' }, 503);
       }
+      const limited = await enforceRateLimit(c, admin, 'email_retry_failed', auth.user.id, 5);
+      if (limited) return limited;
 
       const { data: failedLogs, error } = await admin
         .from('email_notifications')
@@ -2388,7 +2970,7 @@ export function createApiApp(options: ApiAppOptions = {}) {
         .limit(20);
 
       if (error) {
-        return c.json({ error: error.message }, 400);
+        return c.json({ error: safePublicError(error, 'تعذر إتمام الطلب.') }, 400);
       }
 
       const items = failedLogs || [];
@@ -2398,6 +2980,10 @@ export function createApiApp(options: ApiAppOptions = {}) {
       const appOrigin = getAppOrigin(c, env, defaultPort);
 
       for (const row of items) {
+        if (Number(row.retry_count || 0) >= 5) {
+          skipped++;
+          continue;
+        }
         const nextRetryCount = Number(row.retry_count || 0) + 1;
         if (row.order_id && row.notification_type === 'new_order') {
           const { data: ordRow } = await admin
@@ -2443,7 +3029,7 @@ export function createApiApp(options: ApiAppOptions = {}) {
           }
           try {
             const cfg = await resolveEmailConfig(admin, env);
-            const targetEmail = String(row.recipient_email || cfg.recipientEmail);
+            const targetEmail = cfg.recipientEmail;
             const adminUrl = `${appOrigin}/admin/email-settings`;
             const resSend = await sendEmailMessage(
               cfg,
@@ -2480,7 +3066,7 @@ export function createApiApp(options: ApiAppOptions = {}) {
                 status: 'failed',
                 retry_count: nextRetryCount,
                 error_message:
-                  retryErr instanceof Error ? retryErr.message.slice(0, 500) : 'فشلت إعادة المحاولة',
+                  safePublicError(retryErr, 'فشلت إعادة المحاولة'),
               })
               .eq('id', row.id);
             failed++;
@@ -2498,7 +3084,7 @@ export function createApiApp(options: ApiAppOptions = {}) {
         skipped,
       });
     } catch (err) {
-      return c.json({ error: err instanceof Error ? err.message : 'تعذر إعادة المحاولة' }, 500);
+      return c.json({ error: safePublicError(err, 'تعذر إعادة المحاولة') }, 500);
     }
   });
 
@@ -2507,7 +3093,7 @@ export function createApiApp(options: ApiAppOptions = {}) {
     try {
       const env = getEnv(c);
       const auth = await authenticateRequest(c, env);
-      if (!auth || !(await verifyAdminCaller(env, auth.user))) {
+      if (!auth || !(await verifyAdminCaller(env, auth.user, 'super_admin'))) {
         return c.json({ error: 'صلاحية الإدارة مطلوبة.' }, 403);
       }
       const admin = getSupabaseAdmin(env);
@@ -2515,6 +3101,14 @@ export function createApiApp(options: ApiAppOptions = {}) {
         return c.json({ error: 'إعدادات Supabase غير مكتملة.' }, 503);
       }
       const logId = String(c.req.param('logId') || '').trim();
+      const limited = await enforceRateLimit(
+        c,
+        admin,
+        'email_retry_log',
+        `${auth.user.id}:${logId}`,
+        5
+      );
+      if (limited) return limited;
       const { data: row } = await admin
         .from('email_notifications')
         .select('*')
@@ -2525,6 +3119,9 @@ export function createApiApp(options: ApiAppOptions = {}) {
         return c.json({ error: 'سجل الرسالة غير موجود.' }, 404);
       }
 
+      if (Number(row.retry_count || 0) >= 5) {
+        return c.json({ error: 'تم بلوغ الحد الأقصى لمحاولات إعادة الإرسال.' }, 409);
+      }
       const appOrigin = getAppOrigin(c, env, defaultPort);
       const nextRetryCount = Number(row.retry_count || 0) + 1;
       if (row.order_id && row.notification_type === 'new_order') {
@@ -2559,21 +3156,34 @@ export function createApiApp(options: ApiAppOptions = {}) {
       }
 
       const cfg = await resolveEmailConfig(admin, env);
-      const targetEmail = String(row.recipient_email || cfg.recipientEmail);
+      const targetEmail = cfg.recipientEmail;
       const adminUrl = `${appOrigin}/admin/email-settings`;
-      const result = await sendEmailMessage(
-        cfg,
-        {
-          to: targetEmail,
-          subject: String(row.subject || TEST_EMAIL_SUBJECT),
-          html: buildTestEmailHtml(cfg, adminUrl),
-          text: `${row.subject || TEST_EMAIL_SUBJECT}\n\n${TEST_EMAIL_TEXT}`,
+      let result;
+      try {
+        result = await sendEmailMessage(
+          cfg,
+          {
+            to: targetEmail,
+            subject: TEST_EMAIL_SUBJECT,
+            html: buildTestEmailHtml(cfg, adminUrl),
+            text: `${TEST_EMAIL_SUBJECT}\n\n${TEST_EMAIL_TEXT}`,
           adminUrl,
-          edgeFunctionName: 'retry-failed-email',
-        },
-        env,
-        smtpAdapter
-      );
+            edgeFunctionName: 'retry-failed-email',
+          },
+          env,
+          smtpAdapter
+        );
+      } catch (retryErr) {
+        await admin
+          .from('email_notifications')
+          .update({
+            status: 'failed',
+            retry_count: nextRetryCount,
+            error_message: safePublicError(retryErr, 'فشلت إعادة الإرسال'),
+          })
+          .eq('id', logId);
+        throw retryErr;
+      }
       const sentAt = new Date().toISOString();
       await recordEmailNotification(admin, {
         id: logId,
@@ -2581,7 +3191,7 @@ export function createApiApp(options: ApiAppOptions = {}) {
         orderNumber: String(row.order_number || ''),
         notificationType: String(row.notification_type || 'test_email'),
         recipientEmail: targetEmail,
-        subject: String(row.subject || TEST_EMAIL_SUBJECT),
+        subject: TEST_EMAIL_SUBJECT,
         provider: result.via || cfg.provider,
         status: 'accepted',
         providerMessageId: result.messageId || '',
@@ -2591,7 +3201,7 @@ export function createApiApp(options: ApiAppOptions = {}) {
       });
       return c.json({ ok: true, messageId: result.messageId || '' });
     } catch (err) {
-      return c.json({ ok: false, error: err instanceof Error ? err.message : 'فشلت إعادة الإرسال' }, 400);
+      return c.json({ ok: false, error: safePublicError(err, 'فشلت إعادة الإرسال') }, 400);
     }
   });
 
@@ -2600,13 +3210,12 @@ export function createApiApp(options: ApiAppOptions = {}) {
     try {
       const env = getEnv(c);
       const admin = getSupabaseAdmin(env);
-      const cfg = await resolveEmailConfig(admin, env);
-      const secret = cfg.resendWebhookSecret || env.RESEND_WEBHOOK_SECRET || '';
+      const secret = env.RESEND_WEBHOOK_SECRET || '';
       if (!secret) {
         return c.json({ error: 'Webhook secret not configured.' }, 401);
       }
 
-      const rawBody = await c.req.text();
+      const rawBody = await readLimitedRequestText(c.req.raw, MAX_JSON_BODY_BYTES);
       const svixId = String(c.req.header('svix-id') || '');
       const svixTimestamp = String(c.req.header('svix-timestamp') || '');
       const svixSignature = String(c.req.header('svix-signature') || '');
@@ -2624,9 +3233,23 @@ export function createApiApp(options: ApiAppOptions = {}) {
       }
 
       const parsed = rawBody ? (JSON.parse(rawBody) as Record<string, unknown>) : {};
-      const eventType = String(parsed.type || '');
+      const eventType = String(parsed.type || '').slice(0, 80);
       const eventData = (parsed.data || {}) as Record<string, unknown>;
-      const emailId = String(eventData?.email_id || '').trim();
+      const emailId = String(eventData?.email_id || '').trim().slice(0, 160);
+
+      if (admin && svixId) {
+        const { error: dedupeErr } = await admin.from('webhook_events').insert({
+          provider: 'resend',
+          event_id: svixId.slice(0, 160),
+          event_type: eventType,
+        });
+        if (dedupeErr?.code === '23505') {
+          return c.json({ received: true, duplicate: true });
+        }
+        if (dedupeErr) {
+          return c.json({ error: 'Webhook processing failed' }, 500);
+        }
+      }
 
       if (admin && emailId && eventType) {
         const updateInfo = mapWebhookEventToLogUpdate(eventType, eventData);
@@ -2635,10 +3258,34 @@ export function createApiApp(options: ApiAppOptions = {}) {
         if (updateInfo.errorMessage !== undefined) logPatch.error_message = updateInfo.errorMessage;
         if (updateInfo.deliveredAt) logPatch.delivered_at = updateInfo.deliveredAt;
 
-        await admin
+        let updateQuery = admin
           .from('email_notifications')
           .update(logPatch)
           .eq('provider_message_id', emailId);
+        if (updateInfo.status === 'delivered') {
+          updateQuery = updateQuery.in('status', [
+            'sending',
+            'accepted',
+            'sent',
+            'pending_retry',
+            'failed',
+          ]);
+        } else if (updateInfo.status === 'failed') {
+          updateQuery = updateQuery.in('status', [
+            'sending',
+            'accepted',
+            'sent',
+            'pending_retry',
+          ]);
+        } else if (updateInfo.status === 'accepted') {
+          updateQuery = updateQuery.in('status', ['sending', 'pending_retry']);
+        } else {
+          updateQuery = updateQuery.in('status', ['sending', 'accepted', 'sent']);
+        }
+        const { error: updateErr } = await updateQuery;
+        if (updateErr) {
+          return c.json({ error: 'Webhook processing failed' }, 500);
+        }
 
         if (updateInfo.status === 'delivered') {
           await updateEmailSettingsRuntimeStatus(admin, {
@@ -2656,7 +3303,7 @@ export function createApiApp(options: ApiAppOptions = {}) {
       return c.json({ received: true });
     } catch (err) {
       return c.json(
-        { error: err instanceof Error ? err.message : 'Webhook processing failed' },
+        { error: safePublicError(err, 'Webhook processing failed') },
         400
       );
     }

@@ -8,6 +8,9 @@ export const nodeSmtpAdapter: SmtpAdapter = {
       port: cfg.smtpPort,
       secure: cfg.smtpSecure,
       auth: { user: cfg.smtpUser, pass: cfg.smtpPass },
+      connectionTimeout: 10000,
+      greetingTimeout: 10000,
+      socketTimeout: 20000,
     });
     await transporter.verify();
   },
@@ -18,6 +21,9 @@ export const nodeSmtpAdapter: SmtpAdapter = {
       port: cfg.smtpPort,
       secure: cfg.smtpSecure,
       auth: { user: cfg.smtpUser, pass: cfg.smtpPass },
+      connectionTimeout: 10000,
+      greetingTimeout: 10000,
+      socketTimeout: 20000,
     });
 
     const info = await transporter.sendMail({

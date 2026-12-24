@@ -2,13 +2,11 @@ import React, { useState } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
 import { AlertCircle, CheckCircle2, Lock, Mail, Shield, User as UserIcon } from 'lucide-react';
 import { useApp } from '../context/AppContext';
+import { safeInternalPath } from '../lib/safeUrl';
 
 function translateAuthError(err: unknown): string {
   const msg = err instanceof Error ? err.message : String(err);
   const lower = msg.toLowerCase();
-  if (lower.includes('supabase')) {
-    return msg;
-  }
   if (lower.includes('invalid login credentials')) {
     return 'البريد الإلكتروني أو كلمة المرور غير صحيحة.';
   }
@@ -16,22 +14,22 @@ function translateAuthError(err: unknown): string {
     return 'يرجى تأكيد البريد الإلكتروني عبر الرابط المرسل إلى بريدك أولاً.';
   }
   if (lower.includes('user already registered') || lower.includes('already been registered')) {
-    return 'هذا البريد الإلكتروني مسجل مسبقاً.';
+    return 'تعذر إنشاء الحساب بهذه البيانات. جرّبي تسجيل الدخول أو استعادة كلمة المرور.';
   }
   if (lower.includes('password should be at least')) {
-    return 'كلمة المرور يجب أن تكون 6 أحرف على الأقل.';
+    return 'كلمة المرور يجب أن تكون 12 حرفاً على الأقل.';
   }
   if (lower.includes('provider is not enabled')) {
-    return 'يرجى تفعيل موفر تسجيل الدخول في إعدادات Supabase Auth.';
+    return 'طريقة تسجيل الدخول هذه غير متاحة حالياً.';
   }
-  return msg || 'تعذر إتمام العملية، يرجى المحاولة مرة أخرى.';
+  return /[\u0600-\u06FF]/.test(msg) ? msg : 'تعذر إتمام العملية، يرجى المحاولة مرة أخرى.';
 }
 
 export const LoginPage: React.FC = () => {
   const { loginWithGoogle, loginWithEmail, showToast } = useApp();
   const navigate = useNavigate();
   const location = useLocation();
-  const redirectTo = ((location.state as { from?: string } | null)?.from) || '/account';
+  const redirectTo = safeInternalPath((location.state as { from?: string } | null)?.from, '/account');
 
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
@@ -105,6 +103,7 @@ export const LoginPage: React.FC = () => {
               <input
                 type="email"
                 required
+                autoComplete="email"
                 dir="ltr"
                 value={email}
                 onChange={(e) => setEmail(e.target.value)}
@@ -125,6 +124,7 @@ export const LoginPage: React.FC = () => {
               <input
                 type="password"
                 required
+                autoComplete="current-password"
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
                 className="w-full pr-10 pl-3.5 py-2.5 rounded-xl border border-[#D4C2EB] text-sm"
@@ -220,6 +220,7 @@ export const RegisterPage: React.FC = () => {
               <input
                 type="text"
                 required
+                autoComplete="name"
                 value={fullName}
                 onChange={(e) => setFullName(e.target.value)}
                 className="w-full pr-10 pl-3.5 py-2.5 rounded-xl border border-[#D4C2EB] text-sm"
@@ -234,6 +235,7 @@ export const RegisterPage: React.FC = () => {
             <input
               type="email"
               required
+              autoComplete="email"
               dir="ltr"
               value={email}
               onChange={(e) => setEmail(e.target.value)}
@@ -248,7 +250,8 @@ export const RegisterPage: React.FC = () => {
             <input
               type="password"
               required
-              minLength={6}
+              autoComplete="new-password"
+              minLength={12}
               value={password}
               onChange={(e) => setPassword(e.target.value)}
               className="w-full px-3.5 py-2.5 rounded-xl border border-[#D4C2EB] text-sm"
@@ -327,6 +330,7 @@ export const ForgotPasswordPage: React.FC = () => {
               <input
                 type="email"
                 required
+                autoComplete="email"
                 dir="ltr"
                 value={email}
                 onChange={(e) => setEmail(e.target.value)}

@@ -53,10 +53,6 @@ export const AccountPage: React.FC = () => {
   const [city, setCity] = useState<CityCode | ''>(profile?.city || '');
   const [saving, setSaving] = useState(false);
 
-  // Phone verification code confirmation step
-  const [verifyCodeSent, setVerifyCodeSent] = useState<string | null>(null);
-  const [enteredCode, setEnteredCode] = useState('');
-
   useEffect(() => {
     if (profile) {
       setFullName(profile.fullName || '');
@@ -83,34 +79,16 @@ export const AccountPage: React.FC = () => {
     e.preventDefault();
     setSaving(true);
     try {
-      const phoneChanged = phone.trim() !== (profile?.phone || '');
       await updateCustomerProfile(user.uid, {
         fullName: fullName.trim(),
         phone: phone.trim(),
         city,
-        ...(phoneChanged ? { phoneVerified: false } : {}),
       });
       await refreshProfile();
       showToast('تم حفظ بيانات الملف الشخصي');
-      if (phoneChanged && phone.trim().length >= 9) {
-        const code = String(Math.floor(1000 + Math.random() * 9000));
-        setVerifyCodeSent(code);
-      }
     } finally {
       setSaving(false);
     }
-  };
-
-  const handleVerifyPhone = async () => {
-    if (!verifyCodeSent || enteredCode.trim() !== verifyCodeSent) {
-      showToast('رمز التحقق غير مطابق');
-      return;
-    }
-    await updateCustomerProfile(user.uid, { phoneVerified: true });
-    await refreshProfile();
-    setVerifyCodeSent(null);
-    setEnteredCode('');
-    showToast('تم توثيق رقم الجوال بنجاح');
   };
 
   const whatsappHref = buildWhatsappLink(
@@ -208,32 +186,6 @@ export const AccountPage: React.FC = () => {
               />
             </div>
           </div>
-
-          {verifyCodeSent && (
-            <div className="rounded-xl bg-[#FAF6EC] border border-[#C49A45]/40 p-4 space-y-3">
-              <p className="text-xs text-[#3A2E4D]">
-                لتوثيق رقم الجوال الجديد، أدخلي رمز التحقق:{' '}
-                <strong className="tabular-nums">{verifyCodeSent}</strong>
-              </p>
-              <div className="flex gap-2">
-                <input
-                  type="text"
-                  dir="ltr"
-                  placeholder="أدخلي الرمز"
-                  value={enteredCode}
-                  onChange={(e) => setEnteredCode(e.target.value)}
-                  className="flex-1 px-3 py-2 rounded-xl border border-[#D4C2EB] text-sm text-center tabular-nums"
-                />
-                <button
-                  type="button"
-                  onClick={handleVerifyPhone}
-                  className="px-4 py-2 rounded-xl bg-[#6D4C9E] text-white text-xs font-semibold"
-                >
-                  تأكيد الرقم
-                </button>
-              </div>
-            </div>
-          )}
 
           <div>
             <label className="block text-xs font-semibold text-[#1E162B] mb-1.5">المدينة المفضلة</label>

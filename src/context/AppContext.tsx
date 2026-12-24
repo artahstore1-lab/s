@@ -21,7 +21,6 @@ import {
   mapReviewRow,
   mapServiceRow,
   mapSettingsRow,
-  seedInitialDatabaseIfEmpty,
   syncCartToDatabase,
   syncUserAccount,
 } from '../lib/storeApi';
@@ -67,6 +66,9 @@ interface AppContextValue {
   profile: CustomerProfile | null;
   authReady: boolean;
   isAdmin: boolean;
+  adminRole: 'staff' | 'manager' | 'super_admin' | null;
+  isManagerOrAbove: boolean;
+  isSuperAdmin: boolean;
   packages: PackageItem[];
   packageServices: PackageServiceLink[];
   services: ServiceItem[];
@@ -103,7 +105,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [user, setUser] = useState<AuthUser | null>(null);
   const [profile, setProfile] = useState<CustomerProfile | null>(null);
   const [authReady, setAuthReady] = useState(false);
-  const [isAdmin, setIsAdmin] = useState(false);
+  const [adminRole, setAdminRole] = useState<'staff' | 'manager' | 'super_admin' | null>(null);
+  const isAdmin = adminRole !== null;
+  const isManagerOrAbove = adminRole === 'manager' || adminRole === 'super_admin';
+  const isSuperAdmin = adminRole === 'super_admin';
 
   const [packages, setPackages] = useState<PackageItem[]>(INITIAL_PACKAGES as PackageItem[]);
   const [packageServices, setPackageServices] = useState<PackageServiceLink[]>([]);
@@ -153,7 +158,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       supabase.from('services').select('*').order('sort_order', { ascending: true }),
       supabase.from('faqs').select('*').order('sort_order', { ascending: true }),
       supabase.from('reviews').select('*'),
-      supabase.from('availability').select('*'),
+      supabase.rpc('get_public_availability'),
       supabase.rpc('get_public_store_settings'),
     ]);
 
@@ -192,7 +197,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
     if (!mapped) {
       setProfile(null);
-      setIsAdmin(false);
+      setAdminRole(null);
       setNotifications([]);
       setAuthReady(true);
       return;
@@ -208,21 +213,28 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       const prof = await syncUserAccount(mapped.uid, mapped.email, mapped.displayName);
       setProfile(prof);
 
-      let adminFlag =
-        mapped.email.toLowerCase() === ROOT_ADMIN_EMAIL && mapped.emailVerified;
-      if (!adminFlag && mapped.emailVerified) {
+      let resolvedAdminRole: 'staff' | 'manager' | 'super_admin' | null =
+        mapped.email.toLowerCase() === ROOT_ADMIN_EMAIL && mapped.emailVerified
+          ? 'super_admin'
+          : null;
+      if (!resolvedAdminRole && mapped.emailVerified) {
         const { data: roleRow } = await supabase
           .from('admin_roles')
-          .select('active')
+          .select('active, role')
           .eq('uid', mapped.uid)
           .maybeSingle();
-        if (roleRow?.active) {
-          adminFlag = true;
+        if (
+          roleRow?.active &&
+          (roleRow.role === 'staff' ||
+            roleRow.role === 'manager' ||
+            roleRow.role === 'super_admin')
+        ) {
+          resolvedAdminRole = roleRow.role;
         }
       }
-      setIsAdmin(adminFlag);
+      setAdminRole(resolvedAdminRole);
 
-      if (adminFlag) {
+      if (resolvedAdminRole === 'manager' || resolvedAdminRole === 'super_admin') {
         try {
           const { data: bankData } = await supabase.rpc('get_bank_transfer_details', {
             p_booking_id: null,
@@ -240,7 +252,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         } catch {
           // Non-critical bank details sync
         }
-        await seedInitialDatabaseIfEmpty();
       }
 
       const { data: cartRow } = await supabase
@@ -596,6 +607,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         profile,
         authReady,
         isAdmin,
+        adminRole,
+        isManagerOrAbove,
+        isSuperAdmin,
         packages,
         packageServices,
         services,

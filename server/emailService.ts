@@ -138,11 +138,36 @@ export function isResendTestAddress(addressOrHeader: string): boolean {
   return extractRawEmailAddress(addressOrHeader) === 'onboarding@resend.dev';
 }
 
+export function isValidEmailAddress(value: string): boolean {
+  const email = (value || '').trim();
+  return (
+    email.length >= 3 &&
+    email.length <= 254 &&
+    !/[\r\n\s<>]/.test(email) &&
+    /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)
+  );
+}
+
+export function isValidDomainName(value: string): boolean {
+  const domain = (value || '').trim().toLowerCase();
+  return (
+    domain.length >= 4 &&
+    domain.length <= 253 &&
+    !domain.startsWith('.') &&
+    !domain.endsWith('.') &&
+    domain
+      .split('.')
+      .every((label) => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label))
+  );
+}
+
 export function formatFromHeader(senderEmail: string, fromName: string): string {
-  const raw = (senderEmail || '').trim();
-  if (!raw) return '';
-  if (raw.includes('<') && raw.includes('>')) return raw;
-  const cleanName = (fromName || DEFAULT_FROM_NAME).replace(/[<>"]/g, '').trim();
+  const raw = extractRawEmailAddress(senderEmail || '');
+  if (!isValidEmailAddress(raw)) return '';
+  const cleanName = (fromName || DEFAULT_FROM_NAME)
+    .replace(/[\r\n<>"]/g, '')
+    .trim()
+    .slice(0, 80);
   return cleanName ? `${cleanName} <${raw}>` : raw;
 }
 
@@ -181,13 +206,13 @@ export function toPublicEmailSettingsView(cfg: ResolvedEmailConfig): EmailSettin
     smtpHost: cfg.smtpHost,
     smtpPort: cfg.smtpPort,
     smtpSecure: cfg.smtpSecure,
-    smtpUser: cfg.smtpUser,
+    smtpUser: cfg.smtpUser ? `${cfg.smtpUser.slice(0, 2)}***` : '',
     notificationsEnabled: cfg.notificationsEnabled,
     notificationPreferences: cfg.notificationPreferences,
     lastSentAt: cfg.lastSentAt,
-    lastSentMessageId: cfg.lastSentMessageId,
+    lastSentMessageId: '',
     lastSentSubject: cfg.lastSentSubject,
-    lastSentRecipient: cfg.lastSentRecipient,
+    lastSentRecipient: '',
     lastDeliveryStatus: cfg.lastDeliveryStatus,
     lastError: cfg.lastError,
     lastTestedAt: cfg.lastTestedAt,
@@ -249,15 +274,16 @@ export async function resolveEmailConfig(
       ? dbRow.webhooks_enabled
       : Boolean(resendWebhookSecret);
 
-  const smtpHost =
-    (typeof dbRow?.smtp_host === 'string' && dbRow.smtp_host.trim()) || envSmtpHost;
+  // SMTP destination and identity come only from server environment. Values
+  // in the database must never redirect the environment password (SSRF /
+  // credential disclosure through a compromised delegated admin account).
+  const smtpHost = envSmtpHost.trim();
   const smtpPort =
-    (typeof dbRow?.smtp_port === 'number' && dbRow.smtp_port > 0 ? dbRow.smtp_port : 0) ||
-    envSmtpPort;
-  const smtpSecure =
-    typeof dbRow?.smtp_secure === 'boolean' ? dbRow.smtp_secure : envSmtpSecure;
-  const smtpUser =
-    (typeof dbRow?.smtp_user === 'string' && dbRow.smtp_user.trim()) || envSmtpUser;
+    Number.isFinite(envSmtpPort) && envSmtpPort >= 1 && envSmtpPort <= 65535
+      ? Math.floor(envSmtpPort)
+      : 587;
+  const smtpSecure = envSmtpSecure;
+  const smtpUser = envSmtpUser.trim();
   const smtpPass = envSmtpPass.trim();
   const notificationsEnabled =
     typeof dbRow?.notifications_enabled === 'boolean' ? dbRow.notifications_enabled : true;
@@ -593,7 +619,7 @@ export async function recordEmailNotification(
   admin: SupabaseClient | null,
   entry: Omit<EmailNotificationLog, 'id' | 'createdAt'> & { id?: string }
 ): Promise<string> {
-  const id = entry.id || `eml-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+  const id = entry.id || `eml-${crypto.randomUUID()}`;
   if (!admin) return id;
   const { error } = await admin.from('email_notifications').upsert(
     {
@@ -826,11 +852,13 @@ export async function verifySendingDomainWithResend(
   const listResp = await fetch('https://api.resend.com/domains', {
     method: 'GET',
     headers: { Authorization: `Bearer ${cfg.resendApiKey}` },
+    signal: AbortSignal.timeout(15000),
   });
 
   if (!listResp.ok) {
     const bodyText = await listResp.text().catch(() => '');
-    const errMsg = `فشل الاستعلام عن النطاقات من Resend (${listResp.status}): ${bodyText || 'تحقق من المفتاح.'}`;
+    void bodyText;
+    const errMsg = `فشل الاستعلام عن النطاقات من Resend (${listResp.status}). تحقق من المفتاح.`;
     await updateEmailSettingsRuntimeStatus(admin, {
       connectionStatus: 'error',
       lastError: errMsg,
@@ -879,6 +907,7 @@ export async function verifySendingDomainWithResend(
     await fetch(`https://api.resend.com/domains/${encodeURIComponent(matched.id)}/verify`, {
       method: 'POST',
       headers: { Authorization: `Bearer ${cfg.resendApiKey}` },
+      signal: AbortSignal.timeout(15000),
     }).catch(() => undefined);
   }
 
@@ -887,6 +916,7 @@ export async function verifySendingDomainWithResend(
     {
       method: 'GET',
       headers: { Authorization: `Bearer ${cfg.resendApiKey}` },
+      signal: AbortSignal.timeout(15000),
     }
   );
   const detailObj = detailResp.ok
@@ -968,11 +998,13 @@ export async function testEmailConnection(
     const resp = await fetch('https://api.resend.com/domains', {
       method: 'GET',
       headers: { Authorization: `Bearer ${cfg.resendApiKey}` },
+      signal: AbortSignal.timeout(15000),
     });
 
     if (!resp.ok) {
       const errText = await resp.text().catch(() => '');
-      const details = `فشل الاتصال بخدمة Resend (${resp.status}): ${errText || 'تحقق من صحة مفتاح API.'}`;
+      void errText;
+      const details = `فشل الاتصال بخدمة Resend (${resp.status}). تحقق من صحة مفتاح API.`;
       await updateEmailSettingsRuntimeStatus(admin, {
         connectionStatus: 'error',
         lastTestedAt: nowIso,
@@ -1043,9 +1075,23 @@ export async function sendEmailMessage(
   const sbUrl = runtime.SUPABASE_URL || runtime.VITE_SUPABASE_URL || '';
   const sbServiceKey = runtime.SUPABASE_SERVICE_ROLE_KEY || '';
 
-  if (useEdge && sbUrl && sbServiceKey && payload.edgeFunctionName) {
+  let trustedSupabaseOrigin = '';
+  try {
+    const parsed = new URL(sbUrl);
+    if (
+      parsed.protocol === 'https:' &&
+      (parsed.hostname.endsWith('.supabase.co') ||
+        parsed.hostname === 'localhost' ||
+        parsed.hostname === '127.0.0.1')
+    ) {
+      trustedSupabaseOrigin = parsed.origin;
+    }
+  } catch {
+    trustedSupabaseOrigin = '';
+  }
+  if (useEdge && trustedSupabaseOrigin && sbServiceKey && payload.edgeFunctionName) {
     const fnResp = await fetch(
-      `${sbUrl.replace(/\/$/, '')}/functions/v1/${payload.edgeFunctionName}`,
+      `${trustedSupabaseOrigin}/functions/v1/${payload.edgeFunctionName}`,
       {
         method: 'POST',
         headers: {
@@ -1054,16 +1100,9 @@ export async function sendEmailMessage(
         },
         body: JSON.stringify({
           orderId: payload.order?.id || undefined,
-          order: payload.order,
           claimedLogId: payload.claimedLogId || undefined,
-          adminOrderUrl: payload.adminUrl || '',
-          recipientEmail: payload.to,
-          senderEmail: fromHeader,
-          replyTo: cfg.replyTo || undefined,
-          subject: payload.subject,
-          html: payload.html,
-          text: payload.text,
         }),
+        signal: AbortSignal.timeout(20000),
       }
     );
     const fnJson = (await fnResp.json().catch(() => ({}))) as {
@@ -1073,7 +1112,8 @@ export async function sendEmailMessage(
       error?: string;
     };
     if (!fnResp.ok || !fnJson.ok) {
-      throw new Error(fnJson.error || `Supabase Edge Function error (${fnResp.status})`);
+      void fnJson.error;
+      throw new Error(`تعذر الإرسال عبر خدمة البريد (${fnResp.status}).`);
     }
     return {
       messageId: fnJson.messageId,
@@ -1103,7 +1143,7 @@ export async function sendEmailMessage(
       html: payload.html,
       text: payload.text,
     };
-    if (cfg.replyTo && cfg.replyTo.includes('@')) {
+    if (cfg.replyTo && isValidEmailAddress(cfg.replyTo)) {
       requestBody.reply_to = cfg.replyTo;
     }
 
@@ -1112,12 +1152,17 @@ export async function sendEmailMessage(
       headers: {
         'Content-Type': 'application/json',
         Authorization: `Bearer ${cfg.resendApiKey}`,
+        ...(payload.claimedLogId
+          ? { 'Idempotency-Key': payload.claimedLogId }
+          : {}),
       },
       body: JSON.stringify(requestBody),
+      signal: AbortSignal.timeout(20000),
     });
     const body = (await resp.json().catch(() => ({}))) as { id?: string; message?: string };
     if (!resp.ok) {
-      throw new Error(body.message || `Resend error (${resp.status})`);
+      void body.message;
+      throw new Error(`تعذر الإرسال عبر Resend (${resp.status}).`);
     }
     return { messageId: body.id, via: 'resend' };
   }
@@ -1176,8 +1221,9 @@ export function mapWebhookEventToLogUpdate(eventType: string, payloadData: Recor
         deliveredAt: new Date().toISOString(),
       };
     case 'email.delivery_delayed':
+      // Provider is still retrying; do not make the log eligible for a
+      // second manual send.
       return {
-        status: 'pending_retry',
         errorMessage: 'تأخر التسليم مؤقتاً لدى خادم المستلم — قيد إعادة المحاولة',
       };
     case 'email.bounced': {
@@ -1185,7 +1231,7 @@ export function mapWebhookEventToLogUpdate(eventType: string, payloadData: Recor
       return {
         status: 'failed',
         errorMessage:
-          (typeof bounce?.message === 'string' && bounce.message) ||
+          (typeof bounce?.message === 'string' && bounce.message.slice(0, 300)) ||
           'ارتداد الرسالة (Bounced) — تحقق من صحة بريد المستلم.',
       };
     }

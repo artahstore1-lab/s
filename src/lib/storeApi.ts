@@ -1,14 +1,40 @@
 import {
   DEFAULT_HERO_BANNERS,
   DEFAULT_PROMO_BANNER,
-  DEFAULT_STORE_SETTINGS,
-  INITIAL_FAQS,
-  INITIAL_PACKAGES,
-  INITIAL_REVIEWS,
-  INITIAL_SERVICES,
-  INITIAL_STAFF,
 } from '../data/seedCatalog';
 import { getAccessToken, getSupabaseClient, initSupabaseClient } from './supabase';
+import {
+  calculateBundlePricing,
+  normalizeBundleDiscountPercent,
+  type BundlePricing,
+} from '../../shared/packagePricing';
+
+export type { BundlePricing };
+
+export function getPackageBundlePricing(
+  pkg: PackageItem,
+  links: PackageServiceLink[],
+  services: ServiceItem[]
+): BundlePricing {
+  return calculateBundlePricing(
+    links
+      .filter((link) => link.packageId === pkg.id)
+      .sort((a, b) => (a.sortOrder || 0) - (b.sortOrder || 0))
+      .map((link) => {
+        const service = services.find((item) => item.id === link.serviceId);
+        return {
+          serviceId: link.serviceId,
+          name: service?.name || link.serviceId,
+          quantity: link.quantity,
+          standaloneUnitPrice: service?.price ?? null,
+          bundleUnitPriceOverride: link.bundleUnitPrice ?? null,
+          note: link.note || '',
+        };
+      }),
+    pkg.bundleDiscountPercent || 0
+  );
+}
+
 import type {
   AdminRole,
   AppNotification,
@@ -28,7 +54,6 @@ import type {
   EmailProvider,
   EmailSettingsView,
   FaqItem,
-  OrderPaymentStatus,
   PackageItem,
   PackageOrderRecord,
   PackageOrderStatus,
@@ -84,8 +109,7 @@ export function getTodayIsoDate(): string {
 }
 
 export function generateId(prefix: string): string {
-  const rand = Math.random().toString(36).slice(2, 8);
-  return `${prefix}-${Date.now()}-${rand}`;
+  return `${prefix}-${crypto.randomUUID()}`;
 }
 
 export function formatTimestamp(value: unknown): number {
@@ -105,6 +129,12 @@ export async function compressImageToDataUrl(
   maxDim = 1100,
   quality = 0.8
 ): Promise<string> {
+  if (!['image/jpeg', 'image/png', 'image/webp'].includes(file.type)) {
+    throw new Error('يُسمح بصور JPEG أو PNG أو WebP فقط.');
+  }
+  if (file.size > 15 * 1024 * 1024) {
+    throw new Error('حجم الصورة أكبر من 15 ميغابايت.');
+  }
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
     reader.onerror = () => reject(new Error('تعذر قراءة ملف الصورة'));
@@ -112,6 +142,10 @@ export async function compressImageToDataUrl(
       const img = new Image();
       img.onerror = () => reject(new Error('ملف الصورة غير صالح'));
       img.onload = () => {
+        if (img.width > 12000 || img.height > 12000 || img.width * img.height > 40_000_000) {
+          reject(new Error('أبعاد الصورة كبيرة جداً.'));
+          return;
+        }
         let { width, height } = img;
         if (width > maxDim || height > maxDim) {
           if (width > height) {
@@ -154,6 +188,7 @@ export function mapPackageRow(row: any): PackageItem {
     description: row.description,
     tier: row.tier,
     price: row.price === null || row.price === undefined ? null : Number(row.price),
+    bundleDiscountPercent: normalizeBundleDiscountPercent(row.bundle_discount_percent),
     isActive: Boolean(row.is_active),
     isVisible: row.is_visible === undefined || row.is_visible === null ? true : Boolean(row.is_visible),
     isMostPopular: Boolean(row.is_most_popular),
@@ -181,6 +216,10 @@ export function mapPackageServiceRow(row: any): PackageServiceLink {
     packageId: row.package_id,
     serviceId: row.service_id,
     quantity: Number(row.quantity || 1),
+    bundleUnitPrice:
+      row.bundle_unit_price === null || row.bundle_unit_price === undefined
+        ? null
+        : Number(row.bundle_unit_price),
     note: row.note || '',
     sortOrder: Number(row.sort_order || 0),
   };
@@ -451,169 +490,6 @@ function requireSupabase() {
 // ---------------------------------------------------------------------------
 // Seed & Account Helpers
 // ---------------------------------------------------------------------------
-export async function seedInitialDatabaseIfEmpty(): Promise<void> {
-  const supabase = await initSupabaseClient();
-  if (!supabase) return;
-
-  try {
-    const [{ count: pkgCount }, { count: svcCount }] = await Promise.all([
-      supabase.from('packages').select('id', { count: 'exact', head: true }),
-      supabase.from('services').select('id', { count: 'exact', head: true }),
-    ]);
-
-    if (!pkgCount) {
-      const { error: pkgSeedErr } = await supabase.from('packages').upsert(
-        INITIAL_PACKAGES.map((p) => ({
-          id: p.id,
-          slug: p.slug,
-          name: p.name,
-          subtitle: p.subtitle || '',
-          description: p.description,
-          tier: p.tier,
-          price: p.price,
-          is_active: p.isActive,
-          is_visible: p.isVisible ?? true,
-          is_most_popular: p.isMostPopular ?? false,
-          duration: p.duration || '',
-          cities: p.cities || ['makkah', 'jeddah'],
-          image_url: p.imageUrl || '',
-          features: p.features,
-          deliverables: p.deliverables || [],
-          service_ids: p.serviceIds || [],
-          deposit_mode: p.depositMode || 'inherit',
-          deposit_value:
-            p.depositMode === 'percentage' || p.depositMode === 'fixed'
-              ? p.depositValue ?? null
-              : null,
-          requires_schedule: p.requiresSchedule !== false,
-          requires_hall: p.requiresHall !== false,
-          requires_guest_info: Boolean(p.requiresGuestInfo),
-          sort_order: p.sortOrder,
-        })),
-        { onConflict: 'id', ignoreDuplicates: true }
-      );
-      if (pkgSeedErr) console.error('Packages seed error:', pkgSeedErr.message);
-    }
-
-    if (!svcCount) {
-      const { error: svcSeedErr } = await supabase.from('services').upsert(
-        INITIAL_SERVICES.map((s) => ({
-          id: s.id,
-          slug: s.slug,
-          name: s.name,
-          category: s.category,
-          description: s.description,
-          details: s.details,
-          pricing_type: s.pricingType,
-          unit_label: s.unitLabel || 'للمناسبة',
-          price: s.price,
-          allow_quantity: s.allowQuantity,
-          max_quantity: s.maxQuantity || 20,
-          cities: s.cities,
-          is_active: s.isActive,
-          image_url: s.imageUrl || '',
-          deposit_mode: s.depositMode || 'inherit',
-          deposit_value:
-            s.depositMode === 'percentage' || s.depositMode === 'fixed'
-              ? s.depositValue ?? null
-              : null,
-          requires_schedule: s.requiresSchedule !== false,
-          requires_hall: s.requiresHall !== false,
-          requires_guest_info: Boolean(s.requiresGuestInfo),
-          sort_order: s.sortOrder,
-        })),
-        { onConflict: 'id', ignoreDuplicates: true }
-      );
-      if (svcSeedErr) console.error('Services seed error:', svcSeedErr.message);
-    }
-
-    const { error: settingsSeedErr } = await supabase.from('store_settings').upsert(
-      {
-        id: 'main',
-        store_name_ar: DEFAULT_STORE_SETTINGS.storeNameAr,
-        store_name_en: DEFAULT_STORE_SETTINGS.storeNameEn,
-        whatsapp: DEFAULT_STORE_SETTINGS.whatsapp,
-        snapchat: DEFAULT_STORE_SETTINGS.snapchat,
-        tiktok: DEFAULT_STORE_SETTINGS.tiktok,
-        cities: DEFAULT_STORE_SETTINGS.cities,
-        working_hours: DEFAULT_STORE_SETTINGS.workingHours || '',
-        cash_payment_policy: DEFAULT_STORE_SETTINGS.cashPaymentPolicy || '',
-        deposit_enabled: Boolean(DEFAULT_STORE_SETTINGS.depositEnabled),
-        deposit_type: DEFAULT_STORE_SETTINGS.depositType === 'fixed' ? 'fixed' : 'percentage',
-        deposit_value: DEFAULT_STORE_SETTINGS.depositValue ?? null,
-        hero_title: DEFAULT_STORE_SETTINGS.heroTitle || '',
-        hero_subtitle: DEFAULT_STORE_SETTINGS.heroSubtitle || '',
-        hero_image_url: DEFAULT_STORE_SETTINGS.heroImageUrl || '',
-        hero_banners: DEFAULT_STORE_SETTINGS.heroBanners || DEFAULT_HERO_BANNERS,
-        promo_banner: DEFAULT_STORE_SETTINGS.promoBanner || DEFAULT_PROMO_BANNER,
-        about_content: DEFAULT_STORE_SETTINGS.aboutContent || '',
-        booking_policy: DEFAULT_STORE_SETTINGS.bookingPolicy || '',
-        cancellation_policy: DEFAULT_STORE_SETTINGS.cancellationPolicy || '',
-        terms_of_use: DEFAULT_STORE_SETTINGS.termsOfUse || '',
-        privacy_policy: DEFAULT_STORE_SETTINGS.privacyPolicy || '',
-      },
-      { onConflict: 'id', ignoreDuplicates: true }
-    );
-    if (settingsSeedErr) console.error('Store settings seed error:', settingsSeedErr.message);
-
-    const { count: faqCount } = await supabase.from('faqs').select('id', { count: 'exact', head: true });
-    if (!faqCount) {
-      const { error: faqSeedErr } = await supabase.from('faqs').upsert(
-        INITIAL_FAQS.map((f) => ({
-          id: f.id,
-          question: f.question,
-          answer: f.answer,
-          category: f.category || '',
-          sort_order: f.sortOrder,
-          is_active: f.isActive,
-        })),
-        { onConflict: 'id', ignoreDuplicates: true }
-      );
-      if (faqSeedErr) console.error('FAQs seed error:', faqSeedErr.message);
-    }
-
-    if (INITIAL_REVIEWS.length > 0) {
-      const { count: revCount } = await supabase.from('reviews').select('id', { count: 'exact', head: true });
-      if (!revCount) {
-        const { error: revSeedErr } = await supabase.from('reviews').upsert(
-          INITIAL_REVIEWS.map((r) => ({
-            id: r.id,
-            customer_name: r.customerName,
-            city: r.city,
-            event_type: r.eventType,
-            rating: r.rating,
-            comment: r.comment,
-            is_approved: r.isApproved,
-          })),
-          { onConflict: 'id', ignoreDuplicates: true }
-        );
-        if (revSeedErr) console.error('Reviews seed error:', revSeedErr.message);
-      }
-    }
-
-    if (INITIAL_STAFF.length > 0) {
-      const { count: staffCount } = await supabase.from('staff').select('id', { count: 'exact', head: true });
-      if (!staffCount) {
-        const { error: staffSeedErr } = await supabase.from('staff').upsert(
-          INITIAL_STAFF.map((m) => ({
-            id: m.id,
-            name: m.name,
-            role: m.role,
-            phone: m.phone || '',
-            city: m.city,
-            specialty: m.specialty || '',
-            is_active: m.isActive,
-          })),
-          { onConflict: 'id', ignoreDuplicates: true }
-        );
-        if (staffSeedErr) console.error('Staff seed error:', staffSeedErr.message);
-      }
-    }
-  } catch (error) {
-    console.error('Supabase initial seed check:', error);
-  }
-}
-
 export async function logAdminAudit(
   actorUid: string,
   actorEmail: string,
@@ -624,10 +500,12 @@ export async function logAdminAudit(
 ): Promise<void> {
   const supabase = getSupabaseClient();
   if (!supabase) return;
+  const { data: authData } = await supabase.auth.getUser();
+  if (!authData.user || authData.user.id !== actorUid) return;
   const { error } = await supabase.from('audit_logs').insert({
     id: generateId('log'),
-    actor_uid: actorUid,
-    actor_email: actorEmail,
+    actor_uid: authData.user.id,
+    actor_email: (authData.user.email || actorEmail).toLowerCase(),
     action,
     entity_type: entityType,
     entity_id: entityId,
@@ -647,11 +525,13 @@ export async function createNotification(payload: {
 }): Promise<void> {
   const supabase = getSupabaseClient();
   if (!supabase) return;
+  const { data: authData } = await supabase.auth.getUser();
+  if (!authData.user || authData.user.id !== payload.createdBy) return;
   const { error } = await supabase.from('notifications').insert({
     id: generateId('ntf'),
     target_role: payload.targetRole,
     user_id: payload.userId,
-    created_by: payload.createdBy,
+    created_by: authData.user.id,
     title: payload.title.slice(0, 150),
     message: payload.message.slice(0, 480),
     type: payload.type,
@@ -719,15 +599,13 @@ export async function syncUserAccount(
 
 export async function updateCustomerProfile(
   uid: string,
-  updates: Partial<Pick<CustomerProfile, 'fullName' | 'phone' | 'phoneVerified' | 'city' | 'email'>>
+  updates: Partial<Pick<CustomerProfile, 'fullName' | 'phone' | 'city'>>
 ): Promise<void> {
   const supabase = requireSupabase();
   const payload: Record<string, unknown> = {};
   if (updates.fullName !== undefined) payload.full_name = updates.fullName;
   if (updates.phone !== undefined) payload.phone = updates.phone;
-  if (updates.phoneVerified !== undefined) payload.phone_verified = updates.phoneVerified;
   if (updates.city !== undefined) payload.city = updates.city;
-  if (updates.email !== undefined) payload.email = updates.email;
 
   const { error } = await supabase.from('profiles').update(payload).eq('uid', uid);
   if (error) throw new Error(error.message);
@@ -752,69 +630,50 @@ export async function syncCartToDatabase(uid: string, items: CartItem[]): Promis
 export async function uploadCatalogMedia(folder: string, file: File): Promise<string> {
   const compressedDataUrl = await compressImageToDataUrl(file, 1200, 0.82);
   const token = await getAccessToken();
+  if (!token) throw new Error('يجب تسجيل الدخول كمدير لرفع الصور.');
 
-  if (token) {
-    try {
-      const resp = await fetch('/api/upload-media', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`,
-        },
-        body: JSON.stringify({ folder, dataUrl: compressedDataUrl }),
-      });
-      if (resp.ok) {
-        const data = (await resp.json()) as { publicUrl?: string };
-        if (data.publicUrl) return data.publicUrl;
-      }
-    } catch {
-      // Fall back to direct Supabase Storage client upload
-    }
+  const resp = await fetch('/api/upload-media', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify({ folder, dataUrl: compressedDataUrl }),
+  });
+  const data = (await resp.json().catch(() => ({}))) as {
+    publicUrl?: string;
+    error?: string;
+  };
+  if (!resp.ok || !data.publicUrl) {
+    throw new Error(data.error || 'تعذر رفع الصورة.');
   }
-
-  const supabase = requireSupabase();
-  const blob = await (await fetch(compressedDataUrl)).blob();
-  const path = `${folder}/${Date.now()}-${Math.random().toString(36).slice(2, 8)}.jpg`;
-  const { error } = await supabase.storage
-    .from('ertah-media')
-    .upload(path, blob, { contentType: 'image/jpeg', upsert: true });
-  if (error) throw new Error(error.message);
-  const { data } = supabase.storage.from('ertah-media').getPublicUrl(path);
   return data.publicUrl;
 }
 
 export async function getSignedReceiptUrl(pathOrUrl: string): Promise<string> {
-  if (!pathOrUrl) return '';
-  if (pathOrUrl.startsWith('data:') || pathOrUrl.startsWith('http')) {
-    return pathOrUrl;
+  const path = pathOrUrl.trim();
+  if (
+    !path ||
+    path.length > 300 ||
+    path.startsWith('/') ||
+    path.includes('..') ||
+    /^(data:|https?:)/i.test(path)
+  ) {
+    return '';
   }
-
   const token = await getAccessToken();
-  if (token) {
-    try {
-      const resp = await fetch('/api/admin/signed-receipt-url', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`,
-        },
-        body: JSON.stringify({ path: pathOrUrl }),
-      });
-      if (resp.ok) {
-        const data = (await resp.json()) as { url?: string };
-        if (data.url) return data.url;
-      }
-    } catch {
-      // Fallback below
-    }
-  }
-
-  const supabase = getSupabaseClient();
-  if (!supabase) return '';
-  const { data } = await supabase.storage
-    .from('ertah-receipts')
-    .createSignedUrl(pathOrUrl, 60 * 15);
-  return data?.signedUrl || '';
+  if (!token) return '';
+  const resp = await fetch('/api/admin/signed-receipt-url', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify({ path }),
+  });
+  if (!resp.ok) return '';
+  const data = (await resp.json().catch(() => ({}))) as { url?: string };
+  return data.url || '';
 }
 
 // ---------------------------------------------------------------------------
@@ -1173,7 +1032,7 @@ export async function adminReviewBankTransfer(
   decision: 'approved' | 'rejected',
   reviewNotes: string,
   adminUid: string,
-  adminEmail: string
+  _adminEmail: string
 ): Promise<void> {
   if (booking && Number(booking.depositRequired || 0) > 0) {
     await adminProcessOrderPayment({
@@ -1187,7 +1046,6 @@ export async function adminReviewBankTransfer(
     return;
   }
 
-  const supabase = requireSupabase();
   if (decision === 'approved') {
     await adminProcessOrderPayment({
       targetType: 'booking',
@@ -1198,15 +1056,6 @@ export async function adminReviewBankTransfer(
       amount: booking ? Math.max(0, booking.remainingAmount || booking.totalAmount) : undefined,
       notes: reviewNotes,
     });
-    const { error: tErr } = await supabase
-      .from('bank_transfers')
-      .update({
-        status: 'approved',
-        review_notes: reviewNotes.trim(),
-        reviewed_by: adminEmail,
-      })
-      .eq('id', transfer.id);
-    if (tErr) console.error(tErr.message);
     return;
   }
 
@@ -1280,7 +1129,7 @@ export async function adminSavePackage(
     subtitle: pkg.subtitle || '',
     description: pkg.description,
     tier: pkg.tier,
-    price: pkg.price,
+    bundle_discount_percent: normalizeBundleDiscountPercent(pkg.bundleDiscountPercent),
     is_active: pkg.isActive,
     is_visible: pkg.isVisible !== false,
     is_most_popular: Boolean(pkg.isMostPopular),
@@ -1309,13 +1158,19 @@ export async function adminSavePackage(
     isNew ? 'create_package' : 'update_package',
     'package',
     pkg.id,
-    `${pkg.name} | price=${pkg.price} | active=${pkg.isActive} | visible=${row.is_visible}`
+    `${pkg.name} | bundleDiscount=${row.bundle_discount_percent}% | active=${pkg.isActive} | visible=${row.is_visible}`
   );
 }
 
 export async function adminSavePackageServices(
   packageId: string,
-  links: Array<{ id?: string; serviceId: string; quantity: number; note?: string }>,
+  links: Array<{
+    id?: string;
+    serviceId: string;
+    quantity: number;
+    bundleUnitPrice?: number | null;
+    note?: string;
+  }>,
   adminUid: string,
   adminEmail: string
 ): Promise<void> {
@@ -1326,20 +1181,27 @@ export async function adminSavePackageServices(
     .eq('package_id', packageId);
   if (delErr) throw new Error(delErr.message);
 
-  if (links.length > 0) {
-    const rows = links.map((l, idx) => ({
+  const uniqueLinks = Array.from(
+    new Map(links.map((link) => [link.serviceId, link])).values()
+  );
+  if (uniqueLinks.length > 0) {
+    const rows = uniqueLinks.map((l, idx) => ({
       id: l.id || generateId('ps'),
       package_id: packageId,
       service_id: l.serviceId,
-      quantity: Math.max(1, Number(l.quantity || 1)),
-      note: (l.note || '').trim(),
+      quantity: Math.max(1, Math.floor(Number(l.quantity || 1))),
+      bundle_unit_price:
+        l.bundleUnitPrice === null || l.bundleUnitPrice === undefined
+          ? null
+          : Math.max(0, Number(l.bundleUnitPrice)),
+      note: (l.note || '').trim().slice(0, 200),
       sort_order: idx + 1,
     }));
     const { error: insErr } = await supabase.from('package_services').insert(rows);
     if (insErr) throw new Error(insErr.message);
   }
 
-  const serviceIds = links.map((l) => l.serviceId);
+  const serviceIds = uniqueLinks.map((l) => l.serviceId);
   const { error: pkgUpdErr } = await supabase
     .from('packages')
     .update({ service_ids: serviceIds })
@@ -1352,7 +1214,7 @@ export async function adminSavePackageServices(
     'update_package_services',
     'package',
     packageId,
-    `count=${links.length}`
+    `count=${uniqueLinks.length}`
   );
 }
 
@@ -1649,35 +1511,37 @@ export async function adminDeleteReview(
 
 export async function adminAddRole(
   roleDoc: Omit<AdminRole, 'createdAt'>,
-  adminUid: string,
-  adminEmail: string
+  _adminUid: string,
+  _adminEmail: string
 ): Promise<void> {
   const token = await getAccessToken();
-  if (token) {
-    const resp = await fetch('/api/admin/assign-role', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${token}`,
-      },
-      body: JSON.stringify(roleDoc),
-    });
-    if (resp.ok) return;
+  if (!token) {
+    throw new Error('يجب تسجيل الدخول لإدارة صلاحيات المشرفين.');
   }
 
-  const supabase = requireSupabase();
-  const { error } = await supabase.from('admin_roles').upsert(
-    {
-      uid: roleDoc.uid,
-      email: roleDoc.email || '',
-      name: roleDoc.name || '',
-      role: roleDoc.role,
-      active: roleDoc.active,
+  // Role changes must go through the server, which enforces the
+  // super_admin/root boundary and writes the audit record. Never fall back
+  // to a direct table upsert: that would bypass those checks if the API
+  // correctly rejects the caller.
+  const resp = await fetch('/api/admin/assign-role', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
     },
-    { onConflict: 'uid' }
-  );
-  if (error) throw new Error(error.message);
-  await logAdminAudit(adminUid, adminEmail, 'assign_admin_role', 'admin_role', roleDoc.uid, roleDoc.role);
+    body: JSON.stringify(roleDoc),
+  });
+
+  if (!resp.ok) {
+    let message = 'تعذر تحديث صلاحية المشرف.';
+    try {
+      const data = (await resp.json()) as { error?: string };
+      if (data.error) message = data.error;
+    } catch {
+      // Keep the generic Arabic message above.
+    }
+    throw new Error(message);
+  }
 }
 
 export async function markNotificationRead(id: string): Promise<void> {
@@ -1873,6 +1737,7 @@ function normalizePackageOrderPayload(raw: any): PackageOrderRecord {
         : Number(raw.package_price),
     packageQuantity: Number(raw?.package_quantity || 1),
     packageFeatures: Array.isArray(raw?.package_features) ? raw.package_features : [],
+    packageItems: Array.isArray(raw?.package_items) ? raw.package_items : [],
     servicesItems: Array.isArray(raw?.services_items) ? raw.services_items : [],
     totalAmount: totalAmt,
     depositRequired,
@@ -2201,6 +2066,7 @@ export async function adminProcessOrderPayment(params: {
           method: params.method,
           amount: params.amount,
           notes: params.notes,
+          idempotencyKey: crypto.randomUUID(),
         }),
       }
     );
@@ -2231,58 +2097,32 @@ export async function adminProcessOrderPayment(params: {
   }
 
   const supabase = requireSupabase();
-  const { data: rpcRes, error: rpcErr } = await supabase.rpc('admin_process_ertah_payment', {
-    p_target_type: params.targetType,
-    p_target_id: params.targetId,
-    p_action: params.action,
-    p_payment_id: params.paymentId || null,
-    p_method: params.method || 'cash',
-    p_amount: params.amount ?? null,
-    p_notes: params.notes || '',
-    p_actor_email: '',
+  const { data: fnData, error: fnErr } = await supabase.functions.invoke('admin-actions', {
+    body: {
+      action: 'process_payment',
+      targetType: params.targetType,
+      targetId: params.targetId,
+      payAction: params.action,
+      paymentId: params.paymentId,
+      method: params.method,
+      amount: params.amount,
+      notes: params.notes,
+    },
   });
-  if (rpcErr || !rpcRes) {
-    const { data: fnData, error: fnErr } = await supabase.functions.invoke('admin-actions', {
-      body: {
-        action: 'process_payment',
-        targetType: params.targetType,
-        targetId: params.targetId,
-        payAction: params.action,
-        paymentId: params.paymentId,
-        method: params.method,
-        amount: params.amount,
-        notes: params.notes,
-      },
-    });
-    if (fnErr || !(fnData as { ok?: boolean } | null)?.ok) {
-      throw new Error(
-        (fnData as { error?: string } | null)?.error ||
-          rpcErr?.message ||
-          fnErr?.message ||
-          'تعذر تنفيذ العملية المالية.'
-      );
-    }
-    const parsed = fnData as { order?: unknown; booking?: unknown; payments?: unknown[] };
-    return {
-      order: parsed.order ? normalizePackageOrderPayload(parsed.order) : undefined,
-      booking: parsed.booking ? mapBookingRow(parsed.booking) : undefined,
-      payments: (parsed.payments || []).map(mapPaymentRow),
-    };
+  const parsed = fnData as {
+    ok?: boolean;
+    order?: unknown;
+    booking?: unknown;
+    payments?: unknown[];
+    error?: string;
+  } | null;
+  if (fnErr || !parsed?.ok) {
+    throw new Error(parsed?.error || 'تعذر تنفيذ العملية المالية.');
   }
-
-  const payments = await fetchOrderPaymentsLedger(params.targetType, params.targetId);
-  if (params.targetType === 'booking') {
-    const booking = await fetchBookingById(params.targetId);
-    return { booking: booking || undefined, payments };
-  }
-  const { data: ordRow } = await supabase
-    .from('package_orders')
-    .select('*')
-    .eq('id', params.targetId)
-    .maybeSingle();
   return {
-    order: ordRow ? normalizePackageOrderPayload(ordRow) : undefined,
-    payments,
+    order: parsed.order ? normalizePackageOrderPayload(parsed.order) : undefined,
+    booking: parsed.booking ? mapBookingRow(parsed.booking) : undefined,
+    payments: (parsed.payments || []).map(mapPaymentRow),
   };
 }
 

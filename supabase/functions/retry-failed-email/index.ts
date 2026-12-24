@@ -2,24 +2,24 @@
 // Retries failed or pending_retry notifications in email_notifications without duplicating active sends
 // Reads RESEND_API_KEY strictly from Edge Function Secrets
 
-import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
-
-const corsHeaders = {
-  'Access-Control-Allow-Origin': '*',
-  'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type',
-};
+import { createClient } from 'https://esm.sh/@supabase/supabase-js@2.119.2';
+import { getCorsHeaders, guardEdgeRequest, safePublicError } from '../_shared/security.ts';
 
 const ROOT_ADMIN_EMAIL = 'artah.store1@gmail.com';
 
 function formatFrom(email: string, name: string): string {
-  const cleanEmail = email.trim();
-  if (!cleanEmail) return '';
-  if (cleanEmail.includes('<') && cleanEmail.includes('>')) return cleanEmail;
-  const cleanName = name.replace(/[<>"]/g, '').trim() || 'متجر ارتاح ERTAH';
+  const raw = email.trim();
+  const match = raw.match(/<([^>]+)>/);
+  const cleanEmail = (match ? match[1] : raw).trim().toLowerCase();
+  if (!/^[^@\s<>]+@[^@\s<>]+\.[^@\s<>]+$/.test(cleanEmail)) return '';
+  const cleanName = name.replace(/[\r\n<>"]/g, '').trim().slice(0, 80) || 'متجر ارتاح ERTAH';
   return `${cleanName} <${cleanEmail}>`;
 }
 
 Deno.serve(async (req: Request) => {
+  const corsHeaders = getCorsHeaders(req);
+  const guard = guardEdgeRequest(req);
+  if (guard) return guard;
   if (req.method === 'OPTIONS') {
     return new Response('ok', { headers: corsHeaders });
   }
@@ -58,10 +58,13 @@ Deno.serve(async (req: Request) => {
       const emailLower = (u.user.email || '').toLowerCase();
       const { data: roleRow } = await sb
         .from('admin_roles')
-        .select('active')
+        .select('active, role')
         .eq('uid', u.user.id)
         .maybeSingle();
-      if (emailLower !== ROOT_ADMIN_EMAIL && !roleRow?.active) {
+      const isSuperAdmin =
+        (emailLower === ROOT_ADMIN_EMAIL && Boolean(u.user.email_confirmed_at)) ||
+        Boolean(roleRow?.active && roleRow.role === 'super_admin' && u.user.email_confirmed_at);
+      if (!isSuperAdmin) {
         return new Response(
           JSON.stringify({ ok: false, error: 'Admin permission required.' }),
           { status: 403, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
@@ -69,7 +72,7 @@ Deno.serve(async (req: Request) => {
       }
     }
 
-    const body = await req.json().catch(() => ({}));
+    await req.json().catch(() => ({}));
     const { data: dbSettings } = await sb
       .from('email_settings')
       .select('*')
@@ -94,34 +97,6 @@ Deno.serve(async (req: Request) => {
       );
     }
 
-    if (body?.to && body?.subject && body?.html) {
-      const resp = await fetch('https://api.resend.com/emails', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${resendApiKey}`,
-        },
-        body: JSON.stringify({
-          from: String(body.senderEmail || formatFrom(rawFromEmail, rawFromName)),
-          to: [String(body.to)],
-          subject: String(body.subject),
-          html: String(body.html),
-          text: String(body.text || ''),
-        }),
-      });
-      const resJson = await resp.json().catch(() => ({}));
-      if (!resp.ok) {
-        return new Response(
-          JSON.stringify({ ok: false, error: resJson?.message || `Resend failed (${resp.status})` }),
-          { status: 502, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
-        );
-      }
-      return new Response(
-        JSON.stringify({ ok: true, messageId: resJson?.id || '' }),
-        { status: 200, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
-      );
-    }
-
     const { data: failedRows } = await sb
       .from('email_notifications')
       .select('*')
@@ -134,7 +109,15 @@ Deno.serve(async (req: Request) => {
     let skipped = 0;
     const fromHeader = formatFrom(rawFromEmail, rawFromName);
 
+    const defaultRecipient =
+      (typeof dbSettings?.recipient_email === 'string' && dbSettings.recipient_email.trim()) ||
+      Deno.env.get('ADMIN_NOTIFICATION_EMAIL') ||
+      ROOT_ADMIN_EMAIL;
     for (const row of failedRows || []) {
+      if (Number(row.retry_count || 0) >= 5) {
+        skipped++;
+        continue;
+      }
       const nextRetry = Number(row.retry_count || 0) + 1;
 
       if (row.order_id && row.notification_type === 'new_order') {
@@ -194,6 +177,7 @@ Deno.serve(async (req: Request) => {
               orderId: row.order_id,
               claimedLogId: row.id,
             }),
+            signal: AbortSignal.timeout(20000),
           }
         );
         const fnJson = await fnResp.json().catch(() => ({}));
@@ -228,10 +212,11 @@ Deno.serve(async (req: Request) => {
         },
         body: JSON.stringify({
           from: fromHeader,
-          to: [row.recipient_email],
-          subject: row.subject,
-          html: `<div dir="rtl" style="font-family:Arial,sans-serif;padding:20px;"><h3>${row.subject}</h3><p>إعادة إرسال الإشعار المرتبط بالمرجع: ${row.order_number}</p></div>`,
+          to: [defaultRecipient],
+          subject: 'اختبار البريد الإلكتروني – متجر ارتاح',
+          html: `<div dir="rtl" style="font-family:Arial,sans-serif;padding:20px;"><h3>اختبار البريد الإلكتروني – متجر ارتاح</h3><p>إعادة إرسال رسالة اختبار.</p></div>`,
         }),
+        signal: AbortSignal.timeout(20000),
       });
       const resData = await resp.json().catch(() => ({}));
       if (resp.ok) {
@@ -252,7 +237,7 @@ Deno.serve(async (req: Request) => {
           .update({
             status: 'failed',
             retry_count: nextRetry,
-            error_message: String(resData?.message || `Resend failed (${resp.status})`).slice(0, 500),
+            error_message: 'تعذر إرسال البريد الإلكتروني.',
           })
           .eq('id', row.id);
         failed++;
@@ -265,7 +250,7 @@ Deno.serve(async (req: Request) => {
     );
   } catch (err) {
     return new Response(
-      JSON.stringify({ ok: false, error: err instanceof Error ? err.message : 'Unexpected error' }),
+      JSON.stringify({ ok: false, error: safePublicError(err, 'Unexpected error') }),
       { status: 500, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
     );
   }

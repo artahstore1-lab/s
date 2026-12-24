@@ -75,6 +75,9 @@ export interface PackageItem {
   description: string;
   tier: PackageTier;
   price: number | null;
+  bundleDiscountPercent?: number;
+  standaloneTotal?: number | null;
+  bundleSavings?: number | null;
   isActive: boolean;
   isVisible?: boolean;
   isMostPopular?: boolean;
@@ -124,8 +127,21 @@ export interface PackageServiceLink {
   packageId: string;
   serviceId: string;
   quantity: number;
+  bundleUnitPrice?: number | null;
   note?: string;
   sortOrder?: number;
+}
+
+export interface PackageOrderItemSnapshot {
+  serviceId: string;
+  name: string;
+  quantity: number;
+  standaloneUnitPrice: number | null;
+  bundleUnitPrice: number | null;
+  standaloneLineTotal: number | null;
+  bundleLineTotal: number | null;
+  savings: number | null;
+  note?: string;
 }
 
 export interface CartItem {
@@ -478,6 +494,7 @@ export interface PackageOrderRecord {
   packagePrice?: number | null;
   packageQuantity: number;
   packageFeatures?: string[];
+  packageItems?: PackageOrderItemSnapshot[];
   servicesItems: PackageOrderServiceLine[];
   totalAmount: number | null;
   depositRequired: number;

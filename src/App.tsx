@@ -1,4 +1,4 @@
-import React, { useEffect } from 'react';
+import React, { Suspense, lazy, useEffect } from 'react';
 import { BrowserRouter, Navigate, Route, Routes, useLocation } from 'react-router-dom';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { Layout } from './components/Layout';
@@ -17,17 +17,59 @@ import { PackagesPage } from './pages/PackagesPage';
 import { BookingSuccessPage, PaymentSelectPage, TransferUploadPage } from './pages/PaymentPages';
 import { ServiceDetailsPage } from './pages/ServiceDetailsPage';
 import { ServicesPage } from './pages/ServicesPage';
-import { AdminBookingsPage } from './pages/admin/AdminBookingsPage';
-import { AdminCalendarPage } from './pages/admin/AdminCalendarPage';
-import { AdminPackagesPage, AdminServicesPage } from './pages/admin/AdminCatalogPages';
-import { AdminCustomersPage } from './pages/admin/AdminCustomersPage';
-import { AdminDashboardPage } from './pages/admin/AdminDashboardPage';
-import { AdminEmailSettingsPage } from './pages/admin/AdminEmailSettingsPage';
-import { AdminLayout } from './pages/admin/AdminLayout';
-import { AdminNewOrdersPage } from './pages/admin/AdminNewOrdersPage';
-import { AdminPaymentsPage } from './pages/admin/AdminPaymentsPage';
-import { AdminSettingsPage } from './pages/admin/AdminSettingsPage';
-
+const AdminLayout = lazy(() =>
+  import('./pages/admin/AdminLayout').then((m) => ({ default: m.AdminLayout }))
+);
+const AdminDashboardPage = lazy(() =>
+  import('./pages/admin/AdminDashboardPage').then((m) => ({
+    default: m.AdminDashboardPage,
+  }))
+);
+const AdminNewOrdersPage = lazy(() =>
+  import('./pages/admin/AdminNewOrdersPage').then((m) => ({
+    default: m.AdminNewOrdersPage,
+  }))
+);
+const AdminBookingsPage = lazy(() =>
+  import('./pages/admin/AdminBookingsPage').then((m) => ({
+    default: m.AdminBookingsPage,
+  }))
+);
+const AdminPackagesPage = lazy(() =>
+  import('./pages/admin/AdminCatalogPages').then((m) => ({
+    default: m.AdminPackagesPage,
+  }))
+);
+const AdminServicesPage = lazy(() =>
+  import('./pages/admin/AdminCatalogPages').then((m) => ({
+    default: m.AdminServicesPage,
+  }))
+);
+const AdminPaymentsPage = lazy(() =>
+  import('./pages/admin/AdminPaymentsPage').then((m) => ({
+    default: m.AdminPaymentsPage,
+  }))
+);
+const AdminCustomersPage = lazy(() =>
+  import('./pages/admin/AdminCustomersPage').then((m) => ({
+    default: m.AdminCustomersPage,
+  }))
+);
+const AdminCalendarPage = lazy(() =>
+  import('./pages/admin/AdminCalendarPage').then((m) => ({
+    default: m.AdminCalendarPage,
+  }))
+);
+const AdminEmailSettingsPage = lazy(() =>
+  import('./pages/admin/AdminEmailSettingsPage').then((m) => ({
+    default: m.AdminEmailSettingsPage,
+  }))
+);
+const AdminSettingsPage = lazy(() =>
+  import('./pages/admin/AdminSettingsPage').then((m) => ({
+    default: m.AdminSettingsPage,
+  }))
+);
 const RouteSeoAndScroll: React.FC = () => {
   const { pathname } = useLocation();
 
@@ -74,6 +116,13 @@ export default function App() {
       <AppProvider>
         <BrowserRouter>
           <RouteSeoAndScroll />
+          <Suspense
+            fallback={
+              <div className="min-h-screen flex items-center justify-center text-sm text-[#5A4E6E]">
+                جارٍ التحميل...
+              </div>
+            }
+          >
           <Routes>
             {/* Admin Routes (Protected & Independent Layout) */}
             <Route path="/admin" element={<AdminLayout />}>
@@ -128,6 +177,7 @@ export default function App() {
               }
             />
           </Routes>
+          </Suspense>
         </BrowserRouter>
       </AppProvider>
     </ErrorBoundary>
