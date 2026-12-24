@@ -21,7 +21,7 @@ import {
 import { useApp } from '../../context/AppContext';
 
 export const AdminLayout: React.FC = () => {
-  const { supabaseReady, user, authReady, isAdmin, unreadCount, loginWithGoogle, loginWithEmail, logout } = useApp();
+  const { supabaseReady, user, authReady, isAdmin, isManagerOrAbove, isSuperAdmin, unreadCount, loginWithGoogle, loginWithEmail, logout } = useApp();
   const location = useLocation();
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [adminEmail, setAdminEmail] = useState('');
@@ -126,19 +126,57 @@ export const AdminLayout: React.FC = () => {
     );
   }
 
-  const navItems = [
-    { to: '/admin', label: 'لوحة القيادة', icon: LayoutDashboard, end: true },
-    { to: '/admin/orders', label: 'الطلبات الجديدة والمراجعة', icon: ClipboardList },
-    { to: '/admin/bookings', label: 'إدارة الحجوزات', icon: CalendarDays },
-    { to: '/admin/packages', label: 'إدارة الباقات والأسعار', icon: Package },
-    { to: '/admin/services', label: 'إدارة الخدمات المنفردة', icon: Sparkles },
-    { to: '/admin/settings?tab=banners', label: 'إدارة البنرات', icon: ImageIcon },
-    { to: '/admin/payments', label: 'إدارة المدفوعات', icon: CreditCard },
-    { to: '/admin/customers', label: 'بيانات العملاء', icon: Users },
-    { to: '/admin/calendar', label: 'التقويم والتوفر', icon: CalendarDays },
-    { to: '/admin/email-settings', label: 'إعدادات البريد – Resend', icon: Mail },
-    { to: '/admin/settings', label: 'الإعدادات والمحتوى', icon: Settings },
+  const allNavItems = [
+    { to: '/admin', label: 'لوحة القيادة', icon: LayoutDashboard, end: true, access: 'staff' },
+    { to: '/admin/orders', label: 'الطلبات الجديدة والمراجعة', icon: ClipboardList, access: 'staff' },
+    { to: '/admin/bookings', label: 'إدارة الحجوزات', icon: CalendarDays, access: 'staff' },
+    { to: '/admin/packages', label: 'إدارة الباقات والأسعار', icon: Package, access: 'manager' },
+    { to: '/admin/services', label: 'إدارة الخدمات المنفردة', icon: Sparkles, access: 'manager' },
+    { to: '/admin/settings?tab=banners', label: 'إدارة البنرات', icon: ImageIcon, access: 'manager' },
+    { to: '/admin/payments', label: 'إدارة المدفوعات', icon: CreditCard, access: 'manager' },
+    { to: '/admin/customers', label: 'بيانات العملاء', icon: Users, access: 'manager' },
+    { to: '/admin/calendar', label: 'التقويم والتوفر', icon: CalendarDays, access: 'staff' },
+    { to: '/admin/email-settings', label: 'إعدادات البريد – Resend', icon: Mail, access: 'super_admin' },
+    { to: '/admin/settings', label: 'الإعدادات والمحتوى', icon: Settings, access: 'manager' },
   ];
+  const navItems = allNavItems.filter(
+    (item) =>
+      item.access === 'staff' ||
+      (item.access === 'manager' && isManagerOrAbove) ||
+      (item.access === 'super_admin' && isSuperAdmin)
+  );
+
+  const managerOnlyPaths = [
+    '/admin/packages',
+    '/admin/services',
+    '/admin/payments',
+    '/admin/customers',
+    '/admin/settings',
+  ];
+  const routeForbidden =
+    (location.pathname.startsWith('/admin/email-settings') && !isSuperAdmin) ||
+    (managerOnlyPaths.some((path) => location.pathname.startsWith(path)) &&
+      !isManagerOrAbove);
+
+  if (routeForbidden) {
+    return (
+      <div className="min-h-screen bg-[#FCFBFD] flex items-center justify-center p-6">
+        <div className="max-w-md w-full bg-white rounded-3xl border border-[#E9DFF5] p-8 text-center space-y-4">
+          <Shield className="w-10 h-10 text-[#6D4C9E] mx-auto" />
+          <h1 className="text-xl font-bold text-[#1E162B]">صلاحية غير كافية</h1>
+          <p className="text-sm text-[#5A4E6E]">
+            هذه الصفحة متاحة لدور إداري أعلى من دور حسابك الحالي.
+          </p>
+          <Link
+            to="/admin"
+            className="inline-block px-5 py-2.5 rounded-xl bg-[#6D4C9E] text-white text-sm font-semibold"
+          >
+            العودة إلى لوحة القيادة
+          </Link>
+        </div>
+      </div>
+    );
+  }
 
   const isNavItemActive = (to: string, defaultActive: boolean) => {
     if (to === '/admin/settings?tab=banners') {

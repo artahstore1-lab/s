@@ -2,11 +2,7 @@
 // Sends a real Resend test email using RESEND_API_KEY strictly from Edge Function Secrets
 
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
-
-const corsHeaders = {
-  'Access-Control-Allow-Origin': '*',
-  'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type',
-};
+import { getCorsHeaders, guardEdgeRequest, safePublicError } from '../_shared/security.ts';
 
 const ROOT_ADMIN_EMAIL = 'artah.store1@gmail.com';
 const TEST_SUBJECT = 'اختبار البريد الإلكتروني – متجر ارتاح';
@@ -21,6 +17,9 @@ function formatFrom(email: string, name: string): string {
 }
 
 Deno.serve(async (req: Request) => {
+  const corsHeaders = getCorsHeaders(req);
+  const guard = guardEdgeRequest(req);
+  if (guard) return guard;
   if (req.method === 'OPTIONS') {
     return new Response('ok', { headers: corsHeaders });
   }
@@ -60,10 +59,13 @@ Deno.serve(async (req: Request) => {
       const emailLower = (u.user.email || '').toLowerCase();
       const { data: roleRow } = await sb
         .from('admin_roles')
-        .select('active')
+        .select('active, role')
         .eq('uid', u.user.id)
         .maybeSingle();
-      if (emailLower !== ROOT_ADMIN_EMAIL && !roleRow?.active) {
+      const isSuperAdmin =
+        (emailLower === ROOT_ADMIN_EMAIL && Boolean(u.user.email_confirmed_at)) ||
+        Boolean(roleRow?.active && roleRow.role === 'super_admin' && u.user.email_confirmed_at);
+      if (!isSuperAdmin) {
         return new Response(
           JSON.stringify({ ok: false, error: 'Admin permission required.' }),
           { status: 403, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
@@ -134,7 +136,7 @@ Deno.serve(async (req: Request) => {
     const nowIso = new Date().toISOString();
 
     if (!resp.ok) {
-      const errMsg = String(data?.message || `Resend failed (${resp.status})`).slice(0, 500);
+      const errMsg = 'تعذر إرسال البريد الإلكتروني.';
       await sb.from('email_notifications').insert({
         id: `eml-${Date.now()}`,
         order_id: '',
@@ -189,7 +191,7 @@ Deno.serve(async (req: Request) => {
     );
   } catch (err) {
     return new Response(
-      JSON.stringify({ ok: false, error: err instanceof Error ? err.message : 'Unexpected error' }),
+      JSON.stringify({ ok: false, error: safePublicError(err, 'Unexpected error') }),
       { status: 500, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
     );
   }

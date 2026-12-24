@@ -3,15 +3,14 @@
 // to eliminate duplicate or unguarded Resend calls.
 
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
-
-const corsHeaders = {
-  'Access-Control-Allow-Origin': '*',
-  'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type',
-};
+import { getCorsHeaders, guardEdgeRequest, safePublicError } from '../_shared/security.ts';
 
 const ROOT_ADMIN_EMAIL = 'artah.store1@gmail.com';
 
 Deno.serve(async (req: Request) => {
+  const corsHeaders = getCorsHeaders(req);
+  const guard = guardEdgeRequest(req);
+  if (guard) return guard;
   if (req.method === 'OPTIONS') {
     return new Response('ok', { headers: corsHeaders });
   }
@@ -42,10 +41,18 @@ Deno.serve(async (req: Request) => {
       }
       const { data: roleRow } = await sbAuth
         .from('admin_roles')
-        .select('active')
+        .select('active, role')
         .eq('uid', u.user.id)
         .maybeSingle();
-      if ((u.user.email || '').toLowerCase() !== ROOT_ADMIN_EMAIL && !roleRow?.active) {
+      const isManagerOrAbove =
+        ((u.user.email || '').toLowerCase() === ROOT_ADMIN_EMAIL &&
+          Boolean(u.user.email_confirmed_at)) ||
+        Boolean(
+          roleRow?.active &&
+            (roleRow.role === 'manager' || roleRow.role === 'super_admin') &&
+            u.user.email_confirmed_at
+        );
+      if (!isManagerOrAbove) {
         return new Response(
           JSON.stringify({ ok: false, error: 'Admin or service role required.' }),
           { status: 403, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
@@ -89,7 +96,7 @@ Deno.serve(async (req: Request) => {
     });
   } catch (err) {
     return new Response(
-      JSON.stringify({ ok: false, error: err instanceof Error ? err.message : 'Unexpected error' }),
+      JSON.stringify({ ok: false, error: safePublicError(err, 'Unexpected error') }),
       { status: 500, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
     );
   }

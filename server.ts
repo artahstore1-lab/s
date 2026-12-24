@@ -3,6 +3,7 @@ import express, { type Request, type Response } from 'express';
 import path from 'path';
 import { createApiApp } from './server/apiApp';
 import { nodeSmtpAdapter } from './server/nodeSmtp';
+import { pageSecurityHeaders } from './server/security';
 
 const PORT = Number(process.env.PORT) || 3000;
 
@@ -20,6 +21,13 @@ async function readNodeRequestBody(req: Request): Promise<Uint8Array | undefined
 
 async function startServer() {
   const app = express();
+  app.disable('x-powered-by');
+  app.use((_req, res, next) => {
+    for (const [name, value] of Object.entries(pageSecurityHeaders())) {
+      res.setHeader(name, value);
+    }
+    next();
+  });
   const apiApp = createApiApp({ smtpAdapter: nodeSmtpAdapter, defaultPort: PORT });
 
   // Bridge all /api/* requests to the shared Web-Standard Hono router (identical logic to Cloudflare Workers)
@@ -39,6 +47,7 @@ async function startServer() {
         }
       }
 
+      headers.set('x-ertah-client-ip', req.socket.remoteAddress || 'unknown');
       const bodyBytes = await readNodeRequestBody(req);
       const webRequest = new Request(url, {
         method: req.method,
@@ -56,9 +65,9 @@ async function startServer() {
 
       const responseBuffer = Buffer.from(await webResponse.arrayBuffer());
       res.send(responseBuffer);
-    } catch (err) {
+    } catch {
       res.status(500).json({
-        error: err instanceof Error ? err.message : 'Internal server error',
+        error: 'حدث خطأ داخلي. حاول مرة أخرى لاحقاً.',
       });
     }
   });

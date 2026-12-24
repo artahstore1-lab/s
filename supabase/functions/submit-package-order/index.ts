@@ -3,11 +3,7 @@
 // Enforces: honeypot, IP & phone DB rate-limit + duplicate guard, catalog-only pricing, pricing_request classification, private ertah-receipts upload.
 
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
-
-const corsHeaders = {
-  'Access-Control-Allow-Origin': '*',
-  'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type',
-};
+import { getCorsHeaders, guardEdgeRequest, safePublicError } from '../_shared/security.ts';
 
 function detectImageMimeFromMagicBytes(bytes: Uint8Array): string | null {
   if (bytes.length < 12) return null;
@@ -82,12 +78,19 @@ function generateSecureToken(): string {
 }
 
 function getClientIp(req: Request): string {
-  const forwarded = req.headers.get('x-forwarded-for') || '';
-  const first = forwarded.split(',')[0]?.trim();
-  return first || req.headers.get('x-real-ip') || 'unknown';
+  // Supabase Edge runs behind Cloudflare; prefer edge-set headers over the
+  // easily spoofed first X-Forwarded-For entry.
+  return (
+    req.headers.get('cf-connecting-ip')?.trim() ||
+    req.headers.get('x-real-ip')?.trim() ||
+    'unknown'
+  );
 }
 
 Deno.serve(async (req) => {
+  const corsHeaders = getCorsHeaders(req);
+  const guard = guardEdgeRequest(req);
+  if (guard) return guard;
   if (req.method === 'OPTIONS') {
     return new Response('ok', { headers: corsHeaders });
   }
@@ -120,10 +123,13 @@ Deno.serve(async (req) => {
         } else if (Boolean(userData.user.email_confirmed_at)) {
           const { data: roleRow } = await admin
             .from('admin_roles')
-            .select('active')
+            .select('active, role')
             .eq('uid', callerUid)
             .maybeSingle();
-          callerIsAdmin = Boolean(roleRow?.active);
+          callerIsAdmin = Boolean(
+            roleRow?.active &&
+              (roleRow.role === 'manager' || roleRow.role === 'super_admin')
+          );
         }
       }
     }
@@ -249,7 +255,7 @@ Deno.serve(async (req) => {
       if (uploadErr) {
         await releaseClaimedToken();
         return new Response(
-          JSON.stringify({ error: `تعذر رفع صورة الإيصال: ${uploadErr.message}` }),
+          JSON.stringify({ error: `تعذر رفع صورة الإيصال.` }),
           { status: 400, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
         );
       }
@@ -277,7 +283,7 @@ Deno.serve(async (req) => {
         await admin.storage.from('ertah-receipts').remove([storagePath]).catch(() => undefined);
         await releaseClaimedToken();
         return new Response(
-          JSON.stringify({ error: updErr?.message || 'تعذر تحديث بيانات الإيصال للطلب.' }),
+          JSON.stringify({ error: 'تعذر تحديث بيانات الإيصال للطلب.' }),
           { status: 400, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
         );
       }
@@ -316,7 +322,7 @@ Deno.serve(async (req) => {
         await admin.storage.from('ertah-receipts').remove([storagePath]).catch(() => undefined);
         await releaseClaimedToken();
         return new Response(
-          JSON.stringify({ error: `تعذر قراءة سجل الدفعات: ${openPayErr.message}` }),
+          JSON.stringify({ error: `تعذر قراءة سجل الدفعات.` }),
           { status: 500, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
         );
       }
@@ -348,7 +354,7 @@ Deno.serve(async (req) => {
           await admin.storage.from('ertah-receipts').remove([storagePath]).catch(() => undefined);
           await releaseClaimedToken();
           return new Response(
-            JSON.stringify({ error: `تعذر تحديث سجل الدفعات: ${payUpdErr.message}` }),
+            JSON.stringify({ error: `تعذر تحديث سجل الدفعات.` }),
             { status: 500, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
           );
         }
@@ -383,7 +389,7 @@ Deno.serve(async (req) => {
           await admin.storage.from('ertah-receipts').remove([storagePath]).catch(() => undefined);
           await releaseClaimedToken();
           return new Response(
-            JSON.stringify({ error: `تعذر حفظ سجل الدفع: ${payInsErr.message}` }),
+            JSON.stringify({ error: `تعذر حفظ سجل الدفع.` }),
             { status: 500, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
           );
         }
@@ -502,16 +508,8 @@ Deno.serve(async (req) => {
     ]);
 
     if (packagesErr || servicesErr || pkgServicesErr || storeErr) {
-      const dbErrMsg =
-        storeErr?.message ||
-        packagesErr?.message ||
-        servicesErr?.message ||
-        pkgServicesErr?.message ||
-        'Database read error';
       return new Response(
-        JSON.stringify({
-          error: `تعذر قراءة بيانات الكتالوج أو إعدادات العربون من قاعدة البيانات: ${dbErrMsg}`,
-        }),
+        JSON.stringify({ error: 'تعذر قراءة بيانات الكتالوج أو إعدادات العربون حالياً.' }),
         { status: 503, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
       );
     }
@@ -800,7 +798,7 @@ Deno.serve(async (req) => {
         });
       if (uploadErr) {
         return new Response(
-          JSON.stringify({ error: `تعذر رفع صورة إيصال التحويل: ${uploadErr.message}` }),
+          JSON.stringify({ error: `تعذر رفع صورة إيصال التحويل.` }),
           { status: 400, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
         );
       }
@@ -873,7 +871,7 @@ Deno.serve(async (req) => {
         await admin.storage.from('ertah-receipts').remove([uploadedReceiptPath]).catch(() => undefined);
       }
       return new Response(
-        JSON.stringify({ error: insertErr?.message || 'تعذر حفظ الطلب في قاعدة البيانات.' }),
+        JSON.stringify({ error: 'تعذر حفظ الطلب. تحقق من البيانات وحاول مرة أخرى.' }),
         { status: 400, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
       );
     }
@@ -905,7 +903,7 @@ Deno.serve(async (req) => {
           await admin.storage.from('ertah-receipts').remove([uploadedReceiptPath]).catch(() => undefined);
         }
         return new Response(
-          JSON.stringify({ error: `تعذر حفظ سجل الدفع للطلب: ${payInsErr.message}` }),
+          JSON.stringify({ error: `تعذر حفظ سجل الدفع للطلب.` }),
           { status: 500, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
         );
       }
@@ -922,7 +920,7 @@ Deno.serve(async (req) => {
         .maybeSingle();
 
       if (bankErr) {
-        console.error('Bank details read error:', bankErr.message);
+        console.error('Bank details read error:', bankErr.code || 'unknown');
       }
 
       bankDetails = {
@@ -946,7 +944,7 @@ Deno.serve(async (req) => {
           await admin.from('payments').delete().eq('package_order_id', orderId);
           await admin.from('package_orders').delete().eq('id', orderId);
           return new Response(
-            JSON.stringify({ error: `تعذر إصدار رمز رفع الإيصال للطلب: ${tokInsErr.message}` }),
+            JSON.stringify({ error: `تعذر إصدار رمز رفع الإيصال للطلب.` }),
             { status: 500, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
           );
         }
@@ -1005,7 +1003,7 @@ Deno.serve(async (req) => {
     );
   } catch (err) {
     return new Response(
-      JSON.stringify({ error: err instanceof Error ? err.message : 'خطأ في الخادم' }),
+      JSON.stringify({ error: safePublicError(err, 'خطأ في الخادم') }),
       { status: 500, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
     );
   }

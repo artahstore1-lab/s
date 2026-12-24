@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import { QrCode, ScanLine, ShieldCheck, Smartphone, Sparkles, Tag, Users } from 'lucide-react';
+import { safeImageUrl } from '../lib/safeUrl';
 
 interface ServiceVisualProps {
   imageUrl?: string;
@@ -17,12 +18,13 @@ export const ServiceVisual: React.FC<ServiceVisualProps> = ({
   className = 'aspect-[4/3]',
 }) => {
   const [imgError, setImgError] = useState(false);
+  const safeUrl = safeImageUrl(imageUrl);
 
-  if (imageUrl && !imgError) {
+  if (safeUrl && !imgError) {
     return (
       <div className={`relative overflow-hidden bg-[#F4EFF9] ${className}`}>
         <img
-          src={imageUrl}
+          src={safeUrl}
           alt={alt}
           loading="lazy"
           referrerPolicy="no-referrer"

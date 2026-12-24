@@ -5,15 +5,29 @@ export const ROOT_ADMIN_EMAIL = 'artah.store1@gmail.com';
 const buildUrl = (import.meta.env.VITE_SUPABASE_URL as string | undefined)?.trim() || '';
 const buildAnonKey = (import.meta.env.VITE_SUPABASE_ANON_KEY as string | undefined)?.trim() || '';
 
+function isTrustedSupabaseUrl(value: string): boolean {
+  try {
+    const url = new URL(value);
+    return (
+      (url.protocol === 'https:' && url.hostname.endsWith('.supabase.co')) ||
+      url.hostname === 'localhost' ||
+      url.hostname === '127.0.0.1'
+    );
+  } catch {
+    return false;
+  }
+}
+
+const authOptions = {
+  persistSession: true,
+  autoRefreshToken: true,
+  detectSessionInUrl: true,
+  flowType: 'pkce' as const,
+};
+
 let clientInstance: SupabaseClient | null =
-  buildUrl && buildAnonKey
-    ? createClient(buildUrl, buildAnonKey, {
-        auth: {
-          persistSession: true,
-          autoRefreshToken: true,
-          detectSessionInUrl: true,
-        },
-      })
+  buildUrl && buildAnonKey && isTrustedSupabaseUrl(buildUrl)
+    ? createClient(buildUrl, buildAnonKey, { auth: authOptions })
     : null;
 
 let configLoaded = Boolean(clientInstance);
@@ -43,13 +57,14 @@ export async function initSupabaseClient(): Promise<SupabaseClient | null> {
           supabaseUrl?: string;
           supabaseAnonKey?: string;
         };
-        if (data.configured && data.supabaseUrl && data.supabaseAnonKey) {
+        if (
+          data.configured &&
+          data.supabaseUrl &&
+          data.supabaseAnonKey &&
+          isTrustedSupabaseUrl(data.supabaseUrl)
+        ) {
           clientInstance = createClient(data.supabaseUrl, data.supabaseAnonKey, {
-            auth: {
-              persistSession: true,
-              autoRefreshToken: true,
-              detectSessionInUrl: true,
-            },
+            auth: authOptions,
           });
         }
       } catch {

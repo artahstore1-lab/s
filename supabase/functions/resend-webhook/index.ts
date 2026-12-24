@@ -3,11 +3,7 @@
 // Updates email_notifications & email_settings runtime delivery status
 
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
-
-const corsHeaders = {
-  'Access-Control-Allow-Origin': '*',
-  'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type, svix-id, svix-timestamp, svix-signature',
-};
+import { guardEdgeRequest, safePublicError } from '../_shared/security.ts';
 
 function timingSafeEqualBytes(a: Uint8Array, b: Uint8Array): boolean {
   if (a.length !== b.length) return false;
@@ -80,6 +76,9 @@ async function verifySvixSignature(params: {
 }
 
 Deno.serve(async (req: Request) => {
+  const corsHeaders = { 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' };
+  const guard = guardEdgeRequest(req, 262_144);
+  if (guard) return guard;
   if (req.method === 'OPTIONS') {
     return new Response('ok', { headers: corsHeaders });
   }
@@ -169,7 +168,7 @@ Deno.serve(async (req: Request) => {
     });
   } catch (err) {
     return new Response(
-      JSON.stringify({ error: err instanceof Error ? err.message : 'Webhook processing failed' }),
+      JSON.stringify({ error: safePublicError(err, 'Webhook processing failed') }),
       { status: 400, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
     );
   }

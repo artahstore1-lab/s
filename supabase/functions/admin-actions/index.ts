@@ -1,13 +1,12 @@
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
-
-const corsHeaders = {
-  'Access-Control-Allow-Origin': '*',
-  'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type',
-};
+import { getCorsHeaders, guardEdgeRequest, safePublicError } from '../_shared/security.ts';
 
 const ROOT_ADMIN_EMAIL = 'artah.store1@gmail.com';
 
 Deno.serve(async (req) => {
+  const corsHeaders = getCorsHeaders(req);
+  const guard = guardEdgeRequest(req);
+  if (guard) return guard;
   if (req.method === 'OPTIONS') {
     return new Response('ok', { headers: corsHeaders });
   }
@@ -43,10 +42,13 @@ Deno.serve(async (req) => {
     if (!isAllowed) {
       const { data: roleRow } = await supabaseAdmin
         .from('admin_roles')
-        .select('active')
+        .select('active, role')
         .eq('uid', caller.id)
         .maybeSingle();
-      isAllowed = Boolean(roleRow?.active);
+      isAllowed = Boolean(
+        roleRow?.active &&
+          (roleRow.role === 'manager' || roleRow.role === 'super_admin')
+      );
     }
 
     if (!isAllowed) {
@@ -133,7 +135,7 @@ Deno.serve(async (req) => {
       );
 
       if (rpcErr) {
-        return new Response(JSON.stringify({ error: rpcErr.message }), {
+        return new Response(JSON.stringify({ error: safePublicError(rpcErr, 'تعذر إتمام الطلب.') }), {
           status: 400,
           headers: { ...corsHeaders, 'Content-Type': 'application/json' },
         });
@@ -307,7 +309,7 @@ Deno.serve(async (req) => {
       );
 
       if (rpcErr) {
-        return new Response(JSON.stringify({ error: rpcErr.message }), {
+        return new Response(JSON.stringify({ error: safePublicError(rpcErr, 'تعذر إتمام الطلب.') }), {
           status: 400,
           headers: { ...corsHeaders, 'Content-Type': 'application/json' },
         });
@@ -338,7 +340,7 @@ Deno.serve(async (req) => {
     });
   } catch (err) {
     return new Response(
-      JSON.stringify({ error: err instanceof Error ? err.message : 'خطأ في الخادم' }),
+      JSON.stringify({ error: safePublicError(err, 'خطأ في الخادم') }),
       {
         status: 500,
         headers: { ...corsHeaders, 'Content-Type': 'application/json' },

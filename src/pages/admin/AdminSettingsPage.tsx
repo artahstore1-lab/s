@@ -26,7 +26,7 @@ import type {
 
 export const AdminSettingsPage: React.FC = () => {
   const [searchParams, setSearchParams] = useSearchParams();
-  const { settings, faqs, reviews, packages, services, user, refreshCatalog, showToast } = useApp();
+  const { settings, faqs, reviews, packages, services, user, isSuperAdmin, refreshCatalog, showToast } = useApp();
   const paramTab = searchParams.get('tab');
   const initialTab =
     paramTab === 'banners' || paramTab === 'content' || paramTab === 'audit' ? paramTab : 'store';
@@ -1029,6 +1029,7 @@ export const AdminSettingsPage: React.FC = () => {
 
       {tab === 'audit' && (
         <div className="space-y-6">
+          {isSuperAdmin ? (
           <form onSubmit={handleAssignAdmin} className="bg-white rounded-2xl border border-[#E9DFF5] p-6 space-y-4">
             <h2 className="text-base font-bold text-[#1E162B]">منح صلاحية مدير / موظف</h2>
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
@@ -1056,6 +1057,12 @@ export const AdminSettingsPage: React.FC = () => {
               </button>
             </div>
           </form>
+          ) : (
+            <section className="bg-white rounded-2xl border border-[#E9DFF5] p-6">
+              <h2 className="text-base font-bold text-[#1E162B]">صلاحيات المشرفين</h2>
+              <p className="text-sm text-[#5A4E6E] mt-2">منح صلاحيات الإدارة أو تعديلها متاح للمدير الأعلى فقط.</p>
+            </section>
+          )}
 
           <section className="bg-white rounded-2xl border border-[#E9DFF5] p-6 space-y-4">
             <h2 className="text-base font-bold text-[#1E162B]">سجل العمليات الإدارية</h2>

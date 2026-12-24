@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import {
   AlertCircle,
@@ -62,6 +62,7 @@ export const OrderPage: React.FC = () => {
   const [customerName, setCustomerName] = useState('');
   const [customerPhone, setCustomerPhone] = useState('');
   const [city, setCity] = useState<CityCode>(selectedCity === 'jeddah' ? 'jeddah' : 'makkah');
+  const profileCityAppliedRef = useRef(false);
   const [eventType, setEventType] = useState('حفل زفاف');
   const [eventDate, setEventDate] = useState('');
   const [eventTime, setEventTime] = useState('20:00');
@@ -93,16 +94,19 @@ export const OrderPage: React.FC = () => {
   } | null>(null);
 
   useEffect(() => {
-    if (profile) {
-      if (!customerName && profile.fullName && profile.fullName !== 'عميل ارتاح') {
-        setCustomerName(profile.fullName);
-      }
-      if (!customerPhone && profile.phone) {
-        setCustomerPhone(profile.phone);
-      }
-      if (profile.city === 'makkah' || profile.city === 'jeddah') {
-        setCity(profile.city);
-      }
+    if (!profile) return;
+    if (profile.fullName && profile.fullName !== 'عميل ارتاح') {
+      setCustomerName((prev) => prev || profile.fullName);
+    }
+    if (profile.phone) {
+      setCustomerPhone((prev) => prev || profile.phone);
+    }
+    if (
+      !profileCityAppliedRef.current &&
+      (profile.city === 'makkah' || profile.city === 'jeddah')
+    ) {
+      profileCityAppliedRef.current = true;
+      setCity(profile.city);
     }
   }, [profile]);
 

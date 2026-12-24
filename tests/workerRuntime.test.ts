@@ -40,9 +40,8 @@ test('Cloudflare Worker serves /api/health and /api/public-config using per-requ
   const healthRes = await worker.fetch(new Request('https://ertah.example/api/health'), env, dummyCtx);
   assert.equal(healthRes.status, 200);
   const healthJson = (await healthRes.json()) as Record<string, unknown>;
-  assert.equal(healthJson.ok, true);
-  assert.equal(healthJson.supabaseConfigured, true);
-  assert.equal(healthJson.serviceRoleConfigured, true);
+  assert.deepEqual(healthJson, { ok: true });
+  assert.equal(healthRes.headers.get('x-content-type-options'), 'nosniff');
 
   const cfgRes = await worker.fetch(new Request('https://ertah.example/api/public-config'), env, dummyCtx);
   assert.equal(cfgRes.status, 200);
@@ -60,6 +59,7 @@ test('Cloudflare Worker forwards non-/api routes to ASSETS SPA binding and retur
 
   const spaRes = await worker.fetch(new Request('https://ertah.example/packages'), env, dummyCtx);
   assert.equal(spaRes.status, 200);
+  assert.match(spaRes.headers.get('content-security-policy') || '', /frame-ancestors 'none'/);
   assert.equal(await spaRes.text(), 'SPA_ASSET:/packages');
 
   const notFoundApi = await worker.fetch(

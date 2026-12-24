@@ -3,11 +3,7 @@
 // Secrets MUST be set via `supabase secrets set`: RESEND_API_KEY, RESEND_FROM_EMAIL, RESEND_FROM_NAME, ADMIN_NOTIFICATION_EMAIL
 
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
-
-const corsHeaders = {
-  'Access-Control-Allow-Origin': '*',
-  'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type',
-};
+import { getCorsHeaders, guardEdgeRequest, safePublicError } from '../_shared/security.ts';
 
 const ROOT_ADMIN_EMAIL = 'artah.store1@gmail.com';
 const SUBJECT = 'طلب باقة جديد – متجر ارتاح ERTAH';
@@ -114,6 +110,9 @@ function normalizeOrderFromDbOrBody(src: Record<string, unknown>): NormalizedOrd
 }
 
 Deno.serve(async (req: Request) => {
+  const corsHeaders = getCorsHeaders(req);
+  const guard = guardEdgeRequest(req);
+  if (guard) return guard;
   if (req.method === 'OPTIONS') {
     return new Response('ok', { headers: corsHeaders });
   }
@@ -152,15 +151,21 @@ Deno.serve(async (req: Request) => {
           { status: 401, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
         );
       }
-      const isRoot = (user.email || '').toLowerCase() === ROOT_ADMIN_EMAIL;
+      const isRoot =
+        (user.email || '').toLowerCase() === ROOT_ADMIN_EMAIL &&
+        Boolean(user.email_confirmed_at);
       let isAdmin = isRoot;
       if (!isAdmin) {
         const { data: roleRow } = await sb
           .from('admin_roles')
-          .select('active')
+          .select('active, role')
           .eq('uid', user.id)
           .maybeSingle();
-        isAdmin = Boolean(roleRow?.active);
+        isAdmin = Boolean(
+          roleRow?.active &&
+            (roleRow.role === 'manager' || roleRow.role === 'super_admin') &&
+            user.email_confirmed_at
+        );
       }
       if (!isAdmin) {
         return new Response(
@@ -302,7 +307,7 @@ Deno.serve(async (req: Request) => {
       }
       if (claimRetryErr) {
         return new Response(
-          JSON.stringify({ ok: false, emailStatus: 'failed', error: claimRetryErr.message }),
+          JSON.stringify({ ok: false, emailStatus: 'failed', error: safePublicError(claimRetryErr, 'تعذر إتمام الطلب.') }),
           { status: 500, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
         );
       }
@@ -371,7 +376,7 @@ Deno.serve(async (req: Request) => {
           );
         }
         return new Response(
-          JSON.stringify({ ok: false, emailStatus: 'failed', error: lockErr.message }),
+          JSON.stringify({ ok: false, emailStatus: 'failed', error: safePublicError(lockErr, 'تعذر إتمام الطلب.') }),
           { status: 500, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
         );
       }
@@ -492,7 +497,7 @@ Deno.serve(async (req: Request) => {
 
     const resendData = await resendResp.json().catch(() => ({}));
     if (!resendResp.ok) {
-      const errMsg = String(resendData?.message || `Resend failed (${resendResp.status})`).slice(0, 500);
+      const errMsg = 'تعذر إرسال البريد الإلكتروني.';
       await sb
         .from('email_notifications')
         .update({ status: 'failed', error_message: errMsg })
@@ -556,7 +561,7 @@ Deno.serve(async (req: Request) => {
       JSON.stringify({
         ok: false,
         emailStatus: 'failed',
-        error: err instanceof Error ? err.message : 'Unexpected error',
+        error: safePublicError(err, 'Unexpected error'),
       }),
       { status: 500, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
     );
