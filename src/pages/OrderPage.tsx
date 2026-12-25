@@ -30,6 +30,7 @@ import {
   submitPackageOrder,
   uploadPackageOrderReceipt,
 } from '../lib/storeApi';
+import { trackConversion } from '../lib/conversion';
 import {
   CITY_LABELS,
   DEPOSIT_STATUS_LABELS,
@@ -95,6 +96,8 @@ export const OrderPage: React.FC = () => {
     emailStatus: 'sent' | 'failed' | 'disabled' | 'pending';
     emailError?: string;
   } | null>(null);
+
+  useEffect(() => { trackConversion('order_start', '/order'); }, []);
 
   useEffect(() => {
     if (!profile) return;
@@ -281,13 +284,16 @@ export const OrderPage: React.FC = () => {
     const cityAdjustment = subtotal * num(city === 'makkah' ? adj.cityPercentMakkah : adj.cityPercentJeddah) / 100;
     const adjustments = guestAdjustment + durationAdjustment + cityAdjustment;
     const transport = num(city === 'makkah' ? settings.transportFeeMakkah : settings.transportFeeJeddah);
-    const taxable = Math.max(0, subtotal - customDiscount + adjustments + transport);
+    const offer = settings.seasonalOffer;
+    const offerActive = Boolean(offer?.enabled && (!offer.startsAt || new Date(offer.startsAt).getTime() <= Date.now()) && (!offer.endsAt || new Date(offer.endsAt).getTime() >= Date.now()));
+    const seasonalDiscount = offerActive ? subtotal * Math.min(90, num(offer?.discountPercent)) / 100 : 0;
+    const taxable = Math.max(0, subtotal - customDiscount - seasonalDiscount + adjustments + transport);
     const tax = taxable * Math.min(100, num(settings.taxPercent)) / 100;
     const total = taxable + tax;
     const depositRatio = depositPreview.totalAmount > 0 ? depositPreview.depositRequired / depositPreview.totalAmount : 0;
     const deposit = Math.min(total, depositPreview.depositRequired > 0 && settings.depositType === 'fixed'
       ? depositPreview.depositRequired : total * depositRatio);
-    return { servicesSubtotal, customDiscount, guestAdjustment, durationAdjustment, cityAdjustment, transport, tax, total, deposit, remaining: Math.max(0, total - deposit) };
+    return { servicesSubtotal, customDiscount, seasonalDiscount, guestAdjustment, durationAdjustment, cityAdjustment, transport, tax, total, deposit, remaining: Math.max(0, total - deposit) };
   }, [settings, chosenPackage, chosenServiceLines, depositPreview, guestCount, durationHours, city]);
 
   const toggleService = (svcId: string) => {
@@ -380,6 +386,7 @@ export const OrderPage: React.FC = () => {
         companyWebsite,
       });
       setSubmittedResult(res);
+      trackConversion('order_complete', '/order');
       try { localStorage.removeItem('ertah-order-draft-v1'); } catch { /* ignore */ }
       clearCart();
       setPostReceiptError(null);
@@ -1299,6 +1306,7 @@ export const OrderPage: React.FC = () => {
           <div className="border-t border-[#E6D9F5] pt-3.5 space-y-2 text-sm">
             {[
               ['خصم الباقة المخصصة', -quote.customDiscount],
+              ['خصم العرض الموسمي', -quote.seasonalDiscount],
               ['تعديل عدد الحضور', quote.guestAdjustment],
               ['تعديل المدة', quote.durationAdjustment],
               ['تعديل المدينة', quote.cityAdjustment],

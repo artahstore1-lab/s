@@ -794,6 +794,13 @@ export const AdminSettingsPage: React.FC = () => {
                 className="w-full px-3 py-2 rounded-xl border border-[#D4C2EB] text-sm text-right"
               />
             </div>
+            <div>
+              <label className="block text-xs font-semibold mb-1">حساب إنستغرام</label>
+              <input type="text" dir="ltr" value={form.instagram || ''}
+                onChange={(e) => setForm({ ...form, instagram: e.target.value })}
+                placeholder="username"
+                className="w-full px-3 py-2 rounded-xl border border-[#D4C2EB] text-sm text-right" />
+            </div>
           </div>
 
           <div className="border-t border-[#F4EFF9] pt-5 space-y-4">
@@ -897,6 +904,32 @@ export const AdminSettingsPage: React.FC = () => {
                 </div>
               </div>
             )}
+          </div>
+
+          <div className="border-t border-[#F4EFF9] pt-5 space-y-4">
+            <h2 className="text-base font-bold text-[#1E162B]">تذكير المبلغ المتبقي والعرض الموسمي</h2>
+            <div>
+              <label className="block text-xs font-semibold mb-1">تذكير العميل بالمتبقي قبل المناسبة (أيام، 0 = تعطيل)</label>
+              <input type="number" min={0} max={60} value={form.depositReminderDays ?? 3}
+                onChange={(e) => setForm({ ...form, depositReminderDays: Number(e.target.value || 0) })}
+                className="w-full sm:w-56 px-3 py-2 rounded-xl border border-[#D4C2EB] text-sm tabular-nums" />
+            </div>
+            {(() => { const offer = form.seasonalOffer || { enabled: false, title: '', subtitle: '', discountPercent: 0, startsAt: '', endsAt: '', targetLink: '/packages' };
+              const setOffer = (patch: Partial<typeof offer>) => setForm({ ...form, seasonalOffer: { ...offer, ...patch } });
+              return (<div className="space-y-3 bg-[#FAF7FE] border border-[#E6D9F5] rounded-2xl p-4">
+                <label className="inline-flex items-center gap-2 text-sm font-bold cursor-pointer">
+                  <input type="checkbox" checked={Boolean(offer.enabled)} onChange={(e) => setOffer({ enabled: e.target.checked })} />
+                  <span>تفعيل بنر العرض الموسمي (يظهر فقط داخل فترته)</span>
+                </label>
+                {offer.enabled && (<div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <input value={offer.title} onChange={(e) => setOffer({ title: e.target.value })} placeholder="عنوان العرض *" className="px-3 py-2 rounded-xl border border-[#D4C2EB] text-sm bg-white" />
+                  <input value={offer.subtitle} onChange={(e) => setOffer({ subtitle: e.target.value })} placeholder="وصف قصير" className="px-3 py-2 rounded-xl border border-[#D4C2EB] text-sm bg-white" />
+                  <label className="text-xs font-semibold">خصم العرض ٪<input type="number" min={0} max={90} value={offer.discountPercent} onChange={(e) => setOffer({ discountPercent: Number(e.target.value || 0) })} className="mt-1 w-full px-3 py-2 rounded-xl border border-[#D4C2EB] text-sm bg-white tabular-nums" /></label>
+                  <input value={offer.targetLink} onChange={(e) => setOffer({ targetLink: e.target.value })} placeholder="/packages" dir="ltr" className="px-3 py-2 rounded-xl border border-[#D4C2EB] text-sm bg-white text-right" />
+                  <label className="text-xs font-semibold">يبدأ<input type="datetime-local" value={offer.startsAt?.slice(0,16) || ''} onChange={(e) => setOffer({ startsAt: e.target.value })} className="mt-1 w-full px-3 py-2 rounded-xl border border-[#D4C2EB] text-sm bg-white" /></label>
+                  <label className="text-xs font-semibold">ينتهي<input type="datetime-local" value={offer.endsAt?.slice(0,16) || ''} onChange={(e) => setOffer({ endsAt: e.target.value })} className="mt-1 w-full px-3 py-2 rounded-xl border border-[#D4C2EB] text-sm bg-white" /></label>
+                </div>)}
+              </div>); })()}
           </div>
 
           <div className="border-t border-[#F4EFF9] pt-5 space-y-4">

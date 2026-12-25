@@ -357,6 +357,12 @@ export const STATIC_SITEMAP_PATHS = [
   '/privacy-policy',
   '/terms',
   '/cancellation-policy',
+  '/makkah-no-photography-weddings',
+  '/jeddah-no-photography-weddings',
+  '/makkah-hall-phone-inspectors',
+  '/jeddah-hall-phone-inspectors',
+  '/makkah-privacy-pouches',
+  '/jeddah-privacy-pouches',
 ] as const;
 
 export interface CatalogFeedItem {
@@ -1148,6 +1154,29 @@ export function createApiApp(options: ApiAppOptions = {}) {
     }
   });
 
+  // Privacy-preserving conversion funnel event: name + internal path only.
+  app.post('/api/analytics/event', async (c) => {
+    try {
+      const body = await readJsonBody(c, 16_384);
+      const event = String(body.event || '');
+      if (!['package_view', 'order_start', 'order_complete'].includes(event)) {
+        return c.json({ error: 'حدث غير صالح.' }, 400);
+      }
+      const path = normalizePageViewPath(body.path);
+      if (!path || !isTrackablePageViewPath(path)) return c.body(null, 204);
+      const env = getEnv(c);
+      const admin = getSupabaseAdmin(env);
+      const limited = await enforceRateLimit(c, admin, 'analytics_event_ip', getClientIp(c), 300);
+      if (limited) return limited;
+      if (!admin) return c.json({ error: 'إعدادات الخادم غير مكتملة.' }, 503);
+      const { error } = await admin.from('conversion_events').insert({ event, path });
+      if (error) return c.json({ error: 'تعذر تسجيل الحدث حالياً.' }, 503);
+      return c.body(null, 204);
+    } catch (err) {
+      return c.json({ error: safePublicError(err, 'تعذر تسجيل الحدث حالياً.') }, 400);
+    }
+  });
+
   // Admin analytics summary (staff and above), Asia/Riyadh calendar days.
   app.get('/api/admin/analytics', async (c) => {
     try {
@@ -1164,7 +1193,7 @@ export function createApiApp(options: ApiAppOptions = {}) {
       const todayStart = startOfRiyadhDay(now);
       const weekStart = startOfRiyadhDay(now, 6);
       const TOP_PAGES_ROW_CAP = 20_000;
-      const [todayRes, weekRes, rowsRes] = await Promise.all([
+      const [todayRes, weekRes, rowsRes, funnelRes] = await Promise.all([
         admin
           .from('page_views')
           .select('*', { count: 'exact', head: true })
@@ -1179,6 +1208,11 @@ export function createApiApp(options: ApiAppOptions = {}) {
           .gte('created_at', weekStart.toISOString())
           .order('created_at', { ascending: false })
           .limit(TOP_PAGES_ROW_CAP),
+        admin
+          .from('conversion_events')
+          .select('event')
+          .gte('created_at', weekStart.toISOString())
+          .limit(TOP_PAGES_ROW_CAP),
       ]);
       if (todayRes.error || weekRes.error || rowsRes.error) {
         return c.json({ error: 'تعذر تحميل إحصائيات الزيارات حالياً.' }, 503);
@@ -1189,6 +1223,11 @@ export function createApiApp(options: ApiAppOptions = {}) {
         viewsLast7Days: weekRes.count ?? 0,
         topPages: aggregateTopPages(rows, 10),
         topPagesTruncated: rows.length >= TOP_PAGES_ROW_CAP,
+        funnelLast7Days: {
+          packageView: (funnelRes.data || []).filter((r: { event: string }) => r.event === 'package_view').length,
+          orderStart: (funnelRes.data || []).filter((r: { event: string }) => r.event === 'order_start').length,
+          orderComplete: (funnelRes.data || []).filter((r: { event: string }) => r.event === 'order_complete').length,
+        },
         timezone: 'Asia/Riyadh',
         generatedAt: now.toISOString(),
       });
@@ -1744,7 +1783,7 @@ export function createApiApp(options: ApiAppOptions = {}) {
         admin.from('package_services').select('*').order('sort_order', { ascending: true }),
         admin
           .from('store_settings')
-          .select('deposit_enabled, deposit_type, deposit_value, tax_percent, transport_fee_makkah, transport_fee_jeddah, quote_validity_days, custom_bundle_discount_percent, pricing_adjustments')
+          .select('deposit_enabled, deposit_type, deposit_value, seasonal_offer, deposit_reminder_days, tax_percent, transport_fee_makkah, transport_fee_jeddah, quote_validity_days, custom_bundle_discount_percent, pricing_adjustments')
           .eq('id', 'main')
           .maybeSingle(),
       ]);
@@ -2092,6 +2131,16 @@ export function createApiApp(options: ApiAppOptions = {}) {
         paid_amount: 0,
         remaining_amount: financials.remainingAmount,
         deposit_status: financials.depositStatus,
+        deposit_snapshot: {
+          enabled: Boolean(storeRow?.deposit_enabled),
+          type: storeRow?.deposit_type === 'fixed' ? 'fixed' : 'percentage',
+          value: storeRow?.deposit_value ?? null,
+          depositRequired: financials.depositRequired,
+          remainingAmount: Math.max(0, financials.totalAmount - financials.depositRequired),
+          totalAmount: financials.totalAmount,
+          seasonalDiscount: quote.seasonalDiscount,
+          capturedAt: new Date().toISOString(),
+        },
         has_unpriced_items: financials.hasUnpricedItems,
         order_kind: financials.orderKind,
         payment_method: paymentMethod,
@@ -2135,6 +2184,13 @@ export function createApiApp(options: ApiAppOptions = {}) {
           recipient: customerPhone, payload: { orderId, orderNumber },
           dedupe_key: `order_created_customer:${orderId}`,
         },
+        ...(eventDate && financials.depositRequired > 0 && financials.totalAmount > financials.depositRequired && Number(storeRow?.deposit_reminder_days ?? 3) > 0 ? [{
+          id: `ntf-${randomHex(16)}`, channel: customerEmail ? 'email' : 'whatsapp', template_key: 'remaining_balance_reminder',
+          recipient: customerEmail || customerPhone,
+          payload: { orderId, orderNumber, eventDate, remainingAmount: Math.max(0, financials.totalAmount - financials.depositRequired) },
+          dedupe_key: `remaining_reminder:${orderId}`,
+          scheduled_at: new Date(new Date(`${eventDate}T00:00:00Z`).getTime() - Number(storeRow?.deposit_reminder_days ?? 3) * 86400000).toISOString(),
+        }] : []),
         ...(eventDate ? [{
           id: `ntf-${randomHex(16)}`, channel: 'whatsapp', template_key: 'event_reminder_customer',
           recipient: customerPhone, payload: { orderId, orderNumber, eventDate, eventTime },

@@ -8,6 +8,7 @@ import { AccountPage, BookingDetailsPage, MyBookingsPage } from './pages/Account
 import { ForgotPasswordPage, LoginPage, RegisterPage } from './pages/AuthPages';
 import { EventsHospitalityPage } from './pages/EventsHospitalityPage';
 import { HomePage } from './pages/HomePage';
+import { LANDING_PAGES, LandingPage } from './pages/LandingPages';
 import { ContactPage, FaqPage, PolicyPage } from './pages/InfoPages';
 import { PackageDetailsPage } from './pages/PackageDetailsPage';
 import { OrderPage } from './pages/OrderPage';
@@ -96,14 +97,17 @@ const RouteSeoAndScroll: React.FC = () => {
       '/cancellation-policy': 'سياسة الإلغاء والاسترداد | ارتاح ERTAH',
     };
 
-    if (pathname.startsWith('/admin')) {
+    const landing = LANDING_PAGES.find((p) => p.path === pathname);
+    if (landing) {
+      document.title = landing.title;
+    } else if (pathname.startsWith('/admin')) {
       document.title = 'لوحة تحكم الإدارة | ارتاح ERTAH';
     } else if (titles[pathname]) {
       document.title = titles[pathname];
     } else {
       document.title = 'ارتاح | ERTAH — خدمات الخصوصية وتنظيم المناسبات';
     }
-    const description =
+    const description = landing?.description ||
       'خدمات منع التصوير وحماية الخصوصية وتنظيم المناسبات والضيافة في مكة المكرمة وجدة، بباقات تتكون من خدمات مخفضة.';
     let meta = document.querySelector<HTMLMetaElement>('meta[name="description"]');
     if (!meta) {
@@ -165,6 +169,9 @@ export default function App() {
                     <Route path="/services" element={<ServicesPage />} />
                     <Route path="/services/:id" element={<ServiceDetailsPage />} />
                     <Route path="/events-hospitality" element={<EventsHospitalityPage />} />
+                    {LANDING_PAGES.map((page) => (
+                      <Route key={page.slug} path={page.path} element={<LandingPage page={page} />} />
+                    ))}
                     <Route path="/order" element={<OrderPage />} />
                     <Route path="/cart" element={<Navigate to="/order" replace />} />
                     <Route path="/checkout" element={<Navigate to="/order" replace />} />

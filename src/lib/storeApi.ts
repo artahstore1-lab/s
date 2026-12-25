@@ -94,6 +94,12 @@ export function buildTiktokLink(username: string): string {
   return `https://www.tiktok.com/@${encodeURIComponent(username.replace(/^@/, ''))}`;
 }
 
+export function buildInstagramLink(username: string): string {
+  const clean = username.trim().replace(/^@/, '');
+  if (/^https:\/\/(www\.)?instagram\.com\//i.test(clean)) return clean;
+  return `https://www.instagram.com/${encodeURIComponent(clean)}/`;
+}
+
 export function formatPrice(price: number | null | undefined): string {
   if (price === null || price === undefined || Number.isNaN(price)) {
     return 'السعر يُحدَّد من الإدارة';
@@ -315,9 +321,12 @@ export function mapSettingsRow(row: any): StoreSettings {
     storeNameAr: row.store_name_ar || 'ارتاح',
     storeNameEn: row.store_name_en || 'ERTAH',
     logoUrl: typeof row.logo_url === 'string' ? row.logo_url : '',
-    whatsapp: row.whatsapp || '0569035974',
-    snapchat: row.snapchat || 'mmnw_an',
-    tiktok: row.tiktok || 'zsmnw2',
+    whatsapp: row.whatsapp || '',
+    snapchat: row.snapchat || '',
+    tiktok: row.tiktok || '',
+    instagram: row.instagram || '',
+    seasonalOffer: row.seasonal_offer && typeof row.seasonal_offer === 'object' ? { enabled: Boolean(row.seasonal_offer.enabled), title: row.seasonal_offer.title || '', subtitle: row.seasonal_offer.subtitle || '', discountPercent: Number(row.seasonal_offer.discountPercent || 0), startsAt: row.seasonal_offer.startsAt || '', endsAt: row.seasonal_offer.endsAt || '', targetLink: row.seasonal_offer.targetLink || '/packages' } : { enabled: false, title: '', subtitle: '', discountPercent: 0, startsAt: '', endsAt: '', targetLink: '/packages' },
+    depositReminderDays: Number(row.deposit_reminder_days ?? 3),
     cities: Array.isArray(row.cities) ? row.cities : ['makkah', 'jeddah'],
     workingHours: row.working_hours || '',
     bankName: row.bank_name || '',
@@ -1407,8 +1416,11 @@ export async function adminSaveStoreSettings(
       store_name_en: settings.storeNameEn,
       logo_url: (settings.logoUrl || '').trim().slice(0, 500),
       whatsapp: settings.whatsapp,
-      snapchat: settings.snapchat,
-      tiktok: settings.tiktok,
+      snapchat: settings.snapchat || '',
+      tiktok: settings.tiktok || '',
+      instagram: (settings.instagram || '').trim().slice(0, 200),
+      seasonal_offer: settings.seasonalOffer ? { enabled: Boolean(settings.seasonalOffer.enabled), title: (settings.seasonalOffer.title || '').slice(0, 160), subtitle: (settings.seasonalOffer.subtitle || '').slice(0, 300), discountPercent: Math.max(0, Math.min(90, Number(settings.seasonalOffer.discountPercent || 0))), startsAt: settings.seasonalOffer.startsAt || '', endsAt: settings.seasonalOffer.endsAt || '', targetLink: (settings.seasonalOffer.targetLink || '/packages').slice(0, 300) } : { enabled: false },
+      deposit_reminder_days: Math.max(0, Math.min(60, Math.floor(Number(settings.depositReminderDays ?? 3)))),
       cities: ['makkah', 'jeddah'],
       working_hours: settings.workingHours || '',
       cash_payment_policy: settings.cashPaymentPolicy || '',

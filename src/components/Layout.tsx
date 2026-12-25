@@ -15,7 +15,7 @@ import {
 } from 'lucide-react';
 import { useApp } from '../context/AppContext';
 import { AssistantWidget } from './AssistantWidget';
-import { buildSnapchatLink, buildTiktokLink, buildWhatsappLink } from '../lib/storeApi';
+import { buildInstagramLink, buildSnapchatLink, buildTiktokLink, buildWhatsappLink } from '../lib/storeApi';
 import { safeImageUrl } from '../lib/safeUrl';
 import { CITY_LABELS, type CityCode } from '../types/ertah';
 
@@ -132,12 +132,19 @@ export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) =>
     }
   }, [pathname]);
 
-  const whatsappHref = buildWhatsappLink(
-    settings.whatsapp || '0569035974',
-    'السلام عليكم، أرغب بالاستفسار عن خدمات ارتاح للخصوصية والمناسبات.'
+  const whatsappHref = settings.whatsapp
+    ? buildWhatsappLink(settings.whatsapp, 'السلام عليكم، أرغب بالاستفسار عن خدمات ارتاح للخصوصية والمناسبات.')
+    : '';
+  const snapHref = settings.snapchat ? buildSnapchatLink(settings.snapchat) : '';
+  const tiktokHref = settings.tiktok ? buildTiktokLink(settings.tiktok) : '';
+  const instagramHref = settings.instagram ? buildInstagramLink(settings.instagram) : '';
+  const offer = settings.seasonalOffer;
+  const nowMs = Date.now();
+  const offerActive = Boolean(
+    offer?.enabled && offer.title &&
+    (!offer.startsAt || new Date(offer.startsAt).getTime() <= nowMs) &&
+    (!offer.endsAt || new Date(offer.endsAt).getTime() >= nowMs)
   );
-  const snapHref = buildSnapchatLink(settings.snapchat || 'mmnw_an');
-  const tiktokHref = buildTiktokLink(settings.tiktok || 'zsmnw2');
 
   const cartItemCount = cart.reduce((acc, i) => acc + i.quantity, 0);
 
@@ -281,7 +288,16 @@ export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) =>
       </header>
 
       {/* Main Content */}
-      <main className="flex-1">{children}</main>
+      <main className="flex-1">{offerActive && offer && (
+        <div className="bg-gradient-to-l from-[#4C2C7A] to-[#6D4C9E] text-white text-center px-4 py-2.5 text-sm font-bold no-print">
+          <Link to={offer.targetLink || '/packages'} className="hover:underline">
+            {offer.title}
+            {offer.discountPercent > 0 ? ` — خصم ${offer.discountPercent}٪` : ''}
+            {offer.subtitle ? ` · ${offer.subtitle}` : ''}
+          </Link>
+        </div>
+      )}
+      {children}</main>
 
       {/* Toast Notification */}
       {toastMessage && (
@@ -293,8 +309,8 @@ export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) =>
         </div>
       )}
 
-      {/* Floating Green WhatsApp Button (Bottom-Left above Mobile Nav) */}
-      <a
+      {/* Floating Green WhatsApp Button (only when a number is configured) */}
+      {whatsappHref && (<a
         href={whatsappHref}
         target="_blank"
         rel="noopener noreferrer"
@@ -302,7 +318,7 @@ export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) =>
         className="fixed bottom-[88px] left-4 lg:bottom-6 lg:left-6 z-40 w-12 h-12 sm:w-13 sm:h-13 rounded-full bg-[#25D366] text-white shadow-[0_6px_20px_rgba(37,211,102,0.4)] hover:bg-[#1FB857] hover:scale-105 flex items-center justify-center no-print"
       >
         <MessageCircle className="w-6 h-6 stroke-[2]" />
-      </a>
+      </a>)}
 
       {/* Local smart assistant (answers from live store data, no external keys) */}
       <AssistantWidget />
@@ -434,7 +450,7 @@ export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) =>
           <div>
             <h3 className="text-sm font-bold text-[#1E162B] mb-3">تواصل معنا</h3>
             <div className="space-y-2.5 text-sm text-[#5A4E6E]">
-              <div>
+              {whatsappHref && (<div>
                 <a
                   href={whatsappHref}
                   target="_blank"
@@ -443,11 +459,11 @@ export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) =>
                 >
                   <span>واتساب:</span>
                   <span dir="ltr" className="tabular-nums">
-                    {settings.whatsapp || '0569035974'}
+                    {settings.whatsapp}
                   </span>
                 </a>
-              </div>
-              <div>
+              </div>)}
+              {snapHref && (<div>
                 <a
                   href={snapHref}
                   target="_blank"
@@ -455,10 +471,10 @@ export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) =>
                   className="hover:text-[#6D4C9E] inline-flex items-center gap-2"
                 >
                   <span>سناب شات:</span>
-                  <span dir="ltr">{settings.snapchat || 'mmnw_an'}</span>
+                  <span dir="ltr">{settings.snapchat}</span>
                 </a>
-              </div>
-              <div>
+              </div>)}
+              {tiktokHref && (<div>
                 <a
                   href={tiktokHref}
                   target="_blank"
@@ -466,9 +482,15 @@ export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) =>
                   className="hover:text-[#6D4C9E] inline-flex items-center gap-2"
                 >
                   <span>تيك توك:</span>
-                  <span dir="ltr">@{settings.tiktok || 'zsmnw2'}</span>
+                  <span dir="ltr">@{settings.tiktok}</span>
                 </a>
-              </div>
+              </div>)}
+              {instagramHref && (<div>
+                <a href={instagramHref} target="_blank" rel="noopener noreferrer" className="hover:text-[#6D4C9E] inline-flex items-center gap-2">
+                  <span>إنستغرام:</span>
+                  <span dir="ltr">@{settings.instagram?.replace(/^@/, '')}</span>
+                </a>
+              </div>)}
             </div>
           </div>
         </div>

@@ -27,6 +27,7 @@ interface VisitAnalytics {
   todayViews: number;
   last7DaysViews: number;
   topPages: { path: string; views: number }[];
+  funnel: { packageView: number; orderStart: number; orderComplete: number };
 }
 
 function asRecord(value: unknown): Record<string, unknown> | null {
@@ -120,10 +121,16 @@ function normalizeVisitAnalytics(payload: unknown, today: string): VisitAnalytic
   topPages.sort((a, b) => b.views - a.views);
 
   if (todayViews === null && last7DaysViews === null && topPages.length === 0) return null;
+  const funnelRaw = asRecord(data.funnelLast7Days) ?? {};
   return {
     todayViews: todayViews ?? 0,
     last7DaysViews: last7DaysViews ?? 0,
     topPages: topPages.slice(0, 5),
+    funnel: {
+      packageView: asCount(funnelRaw.packageView) ?? 0,
+      orderStart: asCount(funnelRaw.orderStart) ?? 0,
+      orderComplete: asCount(funnelRaw.orderComplete) ?? 0,
+    },
   };
 }
 
@@ -211,6 +218,22 @@ const VisitAnalyticsCard: React.FC = () => {
               </ul>
             )}
           </div>
+        </div>
+      )}
+      {state === 'ready' && analytics && (
+        <div className="border-t border-[#F4EFF9] pt-4">
+          <h3 className="text-sm font-bold text-[#1E162B] mb-3">قمع التحويل — آخر 7 أيام</h3>
+          <div className="grid grid-cols-3 gap-3 text-center">
+            {([['مشاهدة باقة', analytics.funnel.packageView], ['بدء طلب', analytics.funnel.orderStart], ['إتمام طلب', analytics.funnel.orderComplete]] as const).map(([label, value]) => (
+              <div key={label} className="rounded-2xl bg-[#FAF7FE] border border-[#F0E7FA] p-3">
+                <span className="text-[11px] font-semibold text-[#6E6282] block">{label}</span>
+                <strong className="text-xl font-extrabold text-[#5B3A8C] tabular-nums">{value.toLocaleString('ar-SA')}</strong>
+              </div>
+            ))}
+          </div>
+          {analytics.funnel.packageView > 0 && (
+            <p className="text-xs text-[#6E6282] mt-2">نسبة إتمام الطلب من مشاهدات الباقات: {Math.round((analytics.funnel.orderComplete / analytics.funnel.packageView) * 100)}٪</p>
+          )}
         </div>
       )}
     </section>

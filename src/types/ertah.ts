@@ -340,6 +340,16 @@ export interface PromoBannerConfig {
   isActive: boolean;
 }
 
+export interface SeasonalOfferConfig {
+  enabled: boolean;
+  title: string;
+  subtitle: string;
+  discountPercent: number;
+  startsAt: string;
+  endsAt: string;
+  targetLink: string;
+}
+
 export interface StoreSettings {
   id?: string;
   storeNameAr: string;
@@ -348,6 +358,9 @@ export interface StoreSettings {
   whatsapp: string;
   snapchat: string;
   tiktok: string;
+  instagram?: string;
+  seasonalOffer?: SeasonalOfferConfig;
+  depositReminderDays?: number;
   cities: CityCode[];
   workingHours?: string;
   bankName?: string;

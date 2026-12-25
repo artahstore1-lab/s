@@ -1,4 +1,4 @@
-import React, { useMemo } from 'react';
+import React, { useEffect, useMemo } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import {
   ArrowLeft,
@@ -15,12 +15,14 @@ import {
 import { ServiceVisual } from '../components/ServiceVisual';
 import { useApp } from '../context/AppContext';
 import { buildWhatsappLink, formatPrice, getPackageBundlePricing } from '../lib/storeApi';
+import { trackConversion } from '../lib/conversion';
 import { CITY_LABELS } from '../types/ertah';
 
 export const PackageDetailsPage: React.FC = () => {
   const { id } = useParams<{ id: string }>();
   const { packages, packageServices, services, addToCart, settings } = useApp();
   const navigate = useNavigate();
+  useEffect(() => { if (id) trackConversion('package_view', `/packages/${id}`); }, [id]);
 
   const pkg = packages.find((p) => p.id === id || p.slug === id);
 
