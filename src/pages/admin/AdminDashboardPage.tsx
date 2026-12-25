@@ -185,23 +185,24 @@ export const AdminDashboardPage: React.FC = () => {
 
   return (
     <div className="space-y-8">
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+      <div className="admin-hero flex flex-col sm:flex-row sm:items-center justify-between gap-5">
         <div>
-          <h1 className="text-2xl sm:text-3xl font-bold text-[#1E162B]">ملخص الأداء والعمليات</h1>
-          <p className="text-sm text-[#5A4E6E] mt-1">
+          <p className="text-[11px] font-bold tracking-[.25em] text-[#D4AF63] mb-2">ERTAH · لوحة القيادة</p>
+          <h1 className="text-2xl sm:text-[2rem] font-extrabold">ملخص الأداء والعمليات</h1>
+          <p className="text-sm text-[#D8CCE9] mt-2 leading-relaxed">
             متابعة حية لجميع الطلبات والحجوزات والمدفوعات وإحصائيات مكة المكرمة وجدة.
           </p>
         </div>
         <div className="flex flex-wrap gap-2">
           <Link
             to="/admin/orders"
-            className="px-4 py-2 rounded-xl bg-[#6D4C9E] text-white text-xs sm:text-sm font-bold hover:bg-[#5B3A8C]"
+            className="admin-btn-gold"
           >
             الطلبات الجديدة
           </Link>
           <Link
             to="/admin/email-settings"
-            className="px-4 py-2 rounded-xl border border-[#D4C2EB] bg-white text-[#4C2C7A] text-xs sm:text-sm font-bold hover:bg-[#F4EFF9]"
+            className="admin-btn-ghost"
           >
             إعدادات البريد
           </Link>
@@ -251,23 +252,23 @@ export const AdminDashboardPage: React.FC = () => {
           { label: 'حجوزات مكة المكرمة', value: stats.makkahCount },
           { label: 'حجوزات جدة', value: stats.jeddahCount },
         ].map((kpi, idx) => (
-          <div key={idx} className="bg-white rounded-2xl border border-[#E9DFF5] p-4 space-y-1">
-            <span className="text-xs text-[#6E6282] block">{kpi.label}</span>
-            <span className="text-xl font-bold text-[#1E162B] tabular-nums block">{kpi.value}</span>
+          <div key={idx} className="admin-kpi space-y-1.5">
+            <span className="text-xs font-semibold text-[#6E6282] block">{kpi.label}</span>
+            <span className="text-[1.45rem] leading-tight font-extrabold text-[#1E162B] tabular-nums block">{kpi.value}</span>
           </div>
         ))}
       </div>
 
-      <section className="bg-white rounded-2xl border border-[#E9DFF5] p-6 space-y-4">
+      <section className="admin-card p-6 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <h2 className="text-base font-bold text-[#1E162B]">تشغيل اليوم والتقارير المالية</h2>
           <button type="button" onClick={exportCsv} className="px-4 py-2 rounded-xl bg-[#6D4C9E] text-white text-xs font-bold">تصدير CSV</button>
         </div>
         <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
-          <div className="rounded-xl bg-[#FAF7FE] p-3">مناسبات اليوم<br /><strong className="text-lg tabular-nums">{dailyOps.activeOrders}</strong></div>
-          <div className="rounded-xl bg-[#FAF7FE] p-3">طلبات جديدة اليوم<br /><strong className="text-lg tabular-nums">{dailyOps.createdOrders}</strong></div>
-          <div className="rounded-xl bg-[#FAF7FE] p-3">بانتظار التحقق<br /><strong className="text-lg tabular-nums">{dailyOps.needsAttention.pendingVerificationOrderIds.length}</strong></div>
-          <div className="rounded-xl bg-[#FAF7FE] p-3">متبقي اليوم<br /><strong className="text-lg tabular-nums">{formatPrice(dailyOps.remainingAmount)}</strong></div>
+          <div className="rounded-2xl bg-gradient-to-b from-[#FAF7FE] to-white border border-[#F0E7FA] p-4">مناسبات اليوم<br /><strong className="text-lg tabular-nums">{dailyOps.activeOrders}</strong></div>
+          <div className="rounded-2xl bg-gradient-to-b from-[#FAF7FE] to-white border border-[#F0E7FA] p-4">طلبات جديدة اليوم<br /><strong className="text-lg tabular-nums">{dailyOps.createdOrders}</strong></div>
+          <div className="rounded-2xl bg-gradient-to-b from-[#FAF7FE] to-white border border-[#F0E7FA] p-4">بانتظار التحقق<br /><strong className="text-lg tabular-nums">{dailyOps.needsAttention.pendingVerificationOrderIds.length}</strong></div>
+          <div className="rounded-2xl bg-gradient-to-b from-[#FAF7FE] to-white border border-[#F0E7FA] p-4">متبقي اليوم<br /><strong className="text-lg tabular-nums">{formatPrice(dailyOps.remainingAmount)}</strong></div>
         </div>
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
           <input value={opsQuery} onChange={(e) => setOpsQuery(e.target.value)} placeholder="بحث برقم الطلب أو العميل أو الجوال" className="px-3 py-2 rounded-xl border border-[#D4C2EB] text-sm" />
@@ -292,7 +293,7 @@ export const AdminDashboardPage: React.FC = () => {
 
       {/* Charts + Notifications */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-        <section className="lg:col-span-7 bg-white rounded-2xl border border-[#E9DFF5] p-6 space-y-4">
+        <section className="lg:col-span-7 admin-card p-6 space-y-4">
           <h2 className="text-base font-bold text-[#1E162B]">توزيع الحجوزات حسب المدينة</h2>
           <div className="h-64 w-full" dir="ltr">
             <ResponsiveContainer width="100%" height="100%">
@@ -307,7 +308,7 @@ export const AdminDashboardPage: React.FC = () => {
           </div>
         </section>
 
-        <section className="lg:col-span-5 bg-white rounded-2xl border border-[#E9DFF5] p-6 space-y-4">
+        <section className="lg:col-span-5 admin-card p-6 space-y-4">
           <h2 className="text-base font-bold text-[#1E162B] flex items-center gap-2">
             <Bell className="w-4 h-4 text-[#A67F31]" />
             <span>إشعارات الإدارة المباشرة</span>

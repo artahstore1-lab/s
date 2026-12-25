@@ -38,13 +38,14 @@ export const AdminLayout: React.FC = () => {
 
   if (!user || !isAdmin) {
     return (
-      <div className="min-h-screen bg-[#FCFBFD] flex items-center justify-center p-6">
-        <div className="max-w-md w-full bg-white rounded-3xl border border-[#E9DFF5] p-8 text-center space-y-5">
-          <div className="w-14 h-14 rounded-2xl bg-[#F4EFF9] text-[#6D4C9E] flex items-center justify-center mx-auto">
+      <div className="auth-shell min-h-screen flex items-center">
+        <div className="auth-card w-full text-center space-y-5">
+          <div className="auth-emblem">
             <Shield className="w-7 h-7" />
           </div>
           <div className="space-y-2">
-            <h1 className="text-2xl font-bold text-[#1E162B]">لوحة تحكم إدارة ارتاح</h1>
+            <p className="text-[11px] font-bold tracking-[.25em] text-[#A67F31]">ERTAH ADMIN</p>
+            <h1 className="auth-title">لوحة تحكم إدارة ارتاح</h1>
             <p className="text-sm text-[#5A4E6E] leading-relaxed">
               هذه المنطقة محمية ومخصصة لمدير المتجر والموظفين المصرح لهم فقط.
             </p>
@@ -64,8 +65,8 @@ export const AdminLayout: React.FC = () => {
               <>
                 <button
                   type="button"
-                  onClick={() => void loginWithGoogle().catch((e) => setLoginErr(e instanceof Error ? e.message : 'تعذر تسجيل الدخول'))}
-                  className="w-full py-3 rounded-xl bg-[#6D4C9E] text-white text-sm font-semibold hover:bg-[#5B3A8C]"
+                  onClick={() => void loginWithGoogle('/admin').catch((e) => setLoginErr(e instanceof Error ? e.message : 'تعذر تسجيل الدخول'))}
+                  className="auth-primary"
                 >
                   تسجيل دخول المدير عبر Google
                 </button>
@@ -86,7 +87,7 @@ export const AdminLayout: React.FC = () => {
                     placeholder="البريد الإداري"
                     value={adminEmail}
                     onChange={(e) => setAdminEmail(e.target.value)}
-                    className="w-full px-3 py-2 rounded-xl border border-[#D4C2EB] text-xs text-right"
+                    className="auth-input auth-input-plain text-right"
                   />
                   <input
                     type="password"
@@ -94,12 +95,12 @@ export const AdminLayout: React.FC = () => {
                     placeholder="كلمة المرور"
                     value={adminPass}
                     onChange={(e) => setAdminPass(e.target.value)}
-                    className="w-full px-3 py-2 rounded-xl border border-[#D4C2EB] text-xs"
+                    className="auth-input auth-input-plain"
                   />
                   {loginErr && <p className="text-xs text-red-700">{loginErr}</p>}
                   <button
                     type="submit"
-                    className="w-full py-2.5 rounded-xl border border-[#D4C2EB] text-[#1E162B] text-xs font-semibold hover:bg-[#F4EFF9]"
+                    className="auth-google"
                   >
                     دخول بالبريد الإلكتروني
                   </button>
@@ -189,25 +190,25 @@ export const AdminLayout: React.FC = () => {
   };
 
   const linkClass = (to: string) => ({ isActive }: { isActive: boolean }) =>
-    `flex items-center gap-3 px-4 py-2.5 rounded-xl text-sm font-medium transition-colors ${
-      isNavItemActive(to, isActive)
-        ? 'bg-[#6D4C9E] text-white'
-        : 'text-[#4A3E5C] hover:bg-[#F4EFF9] hover:text-[#1E162B]'
+    `admin-nav-link ${isNavItemActive(to, isActive) ? 'admin-nav-link-active' : ''}`;
+  const mobileLinkClass = (to: string) => ({ isActive }: { isActive: boolean }) =>
+    `flex items-center gap-3 px-4 py-2.5 rounded-xl text-sm font-semibold ${
+      isNavItemActive(to, isActive) ? 'bg-[#6D4C9E] text-white shadow-lg' : 'text-[#4A3E5C] hover:bg-[#F4EFF9]'
     }`;
 
   return (
-    <div className="min-h-screen bg-[#FCFBFD] flex flex-col lg:flex-row">
+    <div className="admin-shell min-h-screen flex flex-col lg:flex-row">
       {/* Sidebar Desktop */}
-      <aside className="hidden lg:flex lg:w-64 lg:flex-col bg-white border-l border-[#E9DFF5] p-4 justify-between shrink-0 no-print">
+      <aside className="admin-sidebar hidden lg:flex lg:w-72 lg:flex-col p-5 justify-between shrink-0 no-print lg:sticky lg:top-0 lg:h-screen">
         <div className="space-y-6">
           <div className="px-2 pt-2 flex items-center justify-between">
             <Link to="/admin" className="flex items-center gap-2.5">
-              <span className="w-9 h-9 rounded-xl bg-[#6D4C9E] text-white flex items-center justify-center">
+              <span className="w-11 h-11 rounded-2xl text-[#F3E3BB] flex items-center justify-center bg-gradient-to-br from-[#7C57B3] to-[#2B1D42] shadow-[inset_0_0_0_1px_rgba(212,175,99,.55)]">
                 <Shield className="w-4 h-4" />
               </span>
               <div>
-                <span className="block text-base font-bold text-[#1E162B]">إدارة ارتاح</span>
-                <span className="block text-[11px] text-[#A67F31]">ERTAH Admin</span>
+                <span className="block text-lg font-extrabold text-white">إدارة ارتاح</span>
+                <span className="block text-[11px] font-bold tracking-[.2em] text-[#D4AF63]">ERTAH ADMIN</span>
               </div>
             </Link>
           </div>
@@ -222,10 +223,10 @@ export const AdminLayout: React.FC = () => {
           </nav>
         </div>
 
-        <div className="space-y-2 pt-4 border-t border-[#F4EFF9]">
+        <div className="space-y-2 pt-4 border-t border-white/10">
           <Link
             to="/"
-            className="flex items-center gap-2.5 px-4 py-2.5 rounded-xl text-sm font-medium text-[#5B3A8C] hover:bg-[#F4EFF9]"
+            className="admin-nav-link"
           >
             <Store className="w-4 h-4" />
             <span>عرض المتجر</span>
@@ -233,7 +234,7 @@ export const AdminLayout: React.FC = () => {
           <button
             type="button"
             onClick={() => void logout()}
-            className="w-full flex items-center gap-2.5 px-4 py-2.5 rounded-xl text-sm font-medium text-red-700 hover:bg-red-50"
+            className="admin-nav-link w-full !text-red-300 hover:!bg-red-500/10"
           >
             <LogOut className="w-4 h-4" />
             <span>تسجيل الخروج</span>
@@ -243,7 +244,7 @@ export const AdminLayout: React.FC = () => {
 
       {/* Main Column */}
       <div className="flex-1 flex flex-col min-w-0">
-        <header className="h-16 bg-white border-b border-[#E9DFF5] px-4 sm:px-6 flex items-center justify-between gap-4 no-print">
+        <header className="admin-topbar h-[4.25rem] px-4 sm:px-6 flex items-center justify-between gap-4 no-print sticky top-0 z-30">
           <div className="flex items-center gap-3">
             <button
               type="button"
@@ -253,7 +254,7 @@ export const AdminLayout: React.FC = () => {
             >
               {sidebarOpen ? <X className="w-5 h-5" /> : <Menu className="w-5 h-5" />}
             </button>
-            <span className="text-sm font-semibold text-[#1E162B]">لوحة التحكم الإدارية</span>
+            <div><span className="block text-sm font-extrabold text-[#1E162B]">لوحة التحكم الإدارية</span><span className="block text-[11px] text-[#A67F31] font-semibold">تشغيل · طلبات · مدفوعات</span></div>
           </div>
 
           <div className="flex items-center gap-3">
@@ -269,8 +270,11 @@ export const AdminLayout: React.FC = () => {
                 </span>
               )}
             </Link>
-            <span className="text-xs text-[#5A4E6E] hidden sm:inline" dir="ltr">
-              {user.email}
+            <span className="hidden sm:flex items-center gap-2 rounded-full bg-[#F4EFF9] border border-[#E9DFF5] ps-1.5 pe-3 py-1.5">
+              <span className="w-7 h-7 rounded-full bg-gradient-to-br from-[#7C57B3] to-[#2B1D42] text-[#F3E3BB] text-xs font-extrabold flex items-center justify-center">
+                {(user.email || 'E').charAt(0).toUpperCase()}
+              </span>
+              <span className="text-xs font-semibold text-[#4A3E5C]" dir="ltr">{user.email}</span>
             </span>
           </div>
         </header>
@@ -283,7 +287,7 @@ export const AdminLayout: React.FC = () => {
                 to={item.to}
                 end={item.end}
                 onClick={() => setSidebarOpen(false)}
-                className={linkClass(item.to)}
+                className={mobileLinkClass(item.to)}
               >
                 <item.icon className="w-4 h-4 shrink-0" />
                 <span>{item.label}</span>
@@ -300,7 +304,7 @@ export const AdminLayout: React.FC = () => {
           </div>
         )}
 
-        <main className="flex-1 p-4 sm:p-6 lg:p-8 max-w-7xl w-full mx-auto">
+        <main className="flex-1 p-4 sm:p-6 lg:p-8 max-w-[90rem] w-full mx-auto">
           <Outlet />
         </main>
       </div>

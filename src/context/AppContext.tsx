@@ -23,6 +23,7 @@ import {
   syncCartToDatabase,
   syncUserAccount,
 } from '../lib/storeApi';
+import { safeInternalPath } from '../lib/safeUrl';
 import type {
   AppNotification,
   AvailabilityDay,
@@ -82,7 +83,7 @@ interface AppContextValue {
   unreadCount: number;
   toastMessage: string | null;
   showToast: (msg: string) => void;
-  loginWithGoogle: () => Promise<void>;
+  loginWithGoogle: (redirectPath?: string) => Promise<void>;
   loginWithEmail: (email: string, password: string) => Promise<void>;
   registerWithEmail: (fullName: string, email: string, password: string) => Promise<void>;
   sendPasswordReset: (email: string) => Promise<void>;
@@ -401,19 +402,60 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     };
   }, [supabaseReady, authReady, user, isAdmin]);
 
-  const loginWithGoogle = useCallback(async () => {
+  const loginWithGoogle = useCallback(async (redirectPath = '/account') => {
     const supabase = await initSupabaseClient();
     if (!supabase) {
       throw new Error('لم يتم تفعيل مفاتيح Supabase بعد.');
     }
+    // OAuth leaves the site: remember where to land after the session is
+    // established. Nothing here means "signed in" yet, so callers must not
+    // toast or navigate after awaiting this.
+    try {
+      window.sessionStorage.setItem(
+        'ertah:google-pending-redirect',
+        safeInternalPath(redirectPath, '/account')
+      );
+    } catch {
+      // Storage unavailable: Supabase still returns to /account.
+    }
     const { error } = await supabase.auth.signInWithOAuth({
       provider: 'google',
       options: {
+        // Only /account is allowlisted in Supabase; the stored path above
+        // is applied once the session exists (see effect below). No
+        // prompt=select_account, so Google does not force re-choosing.
         redirectTo: `${window.location.origin}/account`,
       },
     });
-    if (error) throw new Error(error.message);
+    if (error) {
+      try {
+        window.sessionStorage.removeItem('ertah:google-pending-redirect');
+      } catch {
+        // ignore
+      }
+      throw new Error(error.message);
+    }
   }, []);
+
+  // After returning from Google, the PKCE session is exchanged by
+  // supabase-js (detectSessionInUrl). Only then confirm success once and
+  // land on the page the user originally wanted.
+  useEffect(() => {
+    if (!authReady || !user) return;
+    let pending: string | null = null;
+    try {
+      pending = window.sessionStorage.getItem('ertah:google-pending-redirect');
+      if (pending) window.sessionStorage.removeItem('ertah:google-pending-redirect');
+    } catch {
+      return;
+    }
+    if (!pending) return;
+    showToast('تم تسجيل الدخول بنجاح، مرحباً بك في ارتاح');
+    const target = safeInternalPath(pending, '/account');
+    if (target !== window.location.pathname) {
+      window.location.replace(target);
+    }
+  }, [authReady, user, showToast]);
 
   const loginWithEmail = useCallback(async (email: string, password: string) => {
     const supabase = await initSupabaseClient();
