@@ -481,7 +481,7 @@ export const AdminSettingsPage: React.FC = () => {
                       </div>
                     </div>
                     <div className="sm:col-span-2 flex flex-wrap items-center gap-3">
-                      <img
+                      <img loading="lazy" decoding="async"
                         src={banner.imageUrl}
                         alt={banner.title}
                         className="w-24 h-14 rounded-xl object-cover border border-[#E9DFF5]"
@@ -595,7 +595,7 @@ export const AdminSettingsPage: React.FC = () => {
                 </select>
               </div>
               <div className="sm:col-span-2 flex flex-wrap items-center gap-3">
-                <img
+                <img loading="lazy" decoding="async"
                   src={promoBannerObj.imageUrl}
                   alt={promoBannerObj.title}
                   className="w-24 h-14 rounded-xl object-cover border border-[#E9DFF5]"
@@ -788,6 +788,50 @@ export const AdminSettingsPage: React.FC = () => {
                 </div>
               </div>
             )}
+          </div>
+
+          <div className="border-t border-[#F4EFF9] pt-5 space-y-4">
+            <div>
+              <h2 className="text-base font-bold text-[#1E162B]">عرض السعر والباقة المخصصة</h2>
+              <p className="text-xs text-[#6E6282] mt-0.5">كل القيم صفرية افتراضياً ولا تُفعّل إلا بقرار الإدارة.</p>
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+              {([
+                ['taxPercent', 'الضريبة ٪', 100],
+                ['transportFeeMakkah', 'تنقل مكة (ر.س)', undefined],
+                ['transportFeeJeddah', 'تنقل جدة (ر.س)', undefined],
+                ['quoteValidityDays', 'صلاحية عرض السعر (أيام)', 365],
+                ['customBundleDiscountPercent', 'خصم الباقة المخصصة ٪', 90],
+              ] as const).map(([key, label, max]) => (
+                <div key={key}>
+                  <label className="block text-xs font-semibold mb-1">{label}</label>
+                  <input type="number" min={0} max={max} step="any" value={Number(form[key] || 0)}
+                    onChange={(e) => setForm({ ...form, [key]: Number(e.target.value || 0) })}
+                    className="w-full px-3 py-2 rounded-xl border border-[#D4C2EB] text-sm tabular-nums" />
+                </div>
+              ))}
+              {([
+                ['guestThreshold', 'عتبة عدد الحضور'],
+                ['guestPercentPer100', 'زيادة الحضور ٪ لكل 100 فوق العتبة'],
+                ['baseDurationHours', 'الساعات الأساسية'],
+                ['durationPercentPerHour', 'زيادة المدة ٪ لكل ساعة إضافية'],
+                ['cityPercentMakkah', 'تعديل مدينة مكة ٪'],
+                ['cityPercentJeddah', 'تعديل مدينة جدة ٪'],
+              ] as const).map(([key, label]) => (
+                <div key={key}>
+                  <label className="block text-xs font-semibold mb-1">{label}</label>
+                  <input type="number" min={0} step="any"
+                    value={Number((form.pricingAdjustments || {})[key] || 0)}
+                    onChange={(e) => setForm({ ...form, pricingAdjustments: { ...(form.pricingAdjustments || {}), [key]: Number(e.target.value || 0) } })}
+                    className="w-full px-3 py-2 rounded-xl border border-[#D4C2EB] text-sm tabular-nums" />
+                </div>
+              ))}
+            </div>
+            <label className="inline-flex items-center gap-2 text-sm font-bold cursor-pointer">
+              <input type="checkbox" checked={Boolean(form.onlinePaymentEnabled)}
+                onChange={(e) => setForm({ ...form, onlinePaymentEnabled: e.target.checked })} />
+              <span>إظهار الدفع الإلكتروني عند ربط مزود دفع فعلي</span>
+            </label>
           </div>
 
           <div className="border-t border-[#F4EFF9] pt-5 space-y-4">

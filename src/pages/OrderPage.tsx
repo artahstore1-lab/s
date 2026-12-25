@@ -53,7 +53,7 @@ const EVENT_TYPE_PRESETS = [
 
 export const OrderPage: React.FC = () => {
   const [searchParams] = useSearchParams();
-  const { packages, packageServices, services, settings, selectedCity, user, profile, showToast } =
+  const { packages, packageServices, services, settings, selectedCity, user, profile, showToast, cart, clearCart } =
     useApp();
 
   const initialPkgParam = searchParams.get('package') || '';
@@ -69,6 +69,8 @@ export const OrderPage: React.FC = () => {
   const [eventTime, setEventTime] = useState('20:00');
   const [hallName, setHallName] = useState('');
   const [guestCount, setGuestCount] = useState<string>('150');
+  const [durationHours, setDurationHours] = useState<string>('6');
+  const [draftRestored, setDraftRestored] = useState(false);
   const [selectedPackageId, setSelectedPackageId] = useState<string>(initialPkgParam);
   const [packageQuantity, setPackageQuantity] = useState<number>(1);
   const [selectedServices, setSelectedServices] = useState<Record<string, number>>(() =>
@@ -110,6 +112,50 @@ export const OrderPage: React.FC = () => {
       setCity(profile.city);
     }
   }, [profile]);
+
+  useEffect(() => {
+    if (!initialPkgParam && !initialSvcParam && cart.length > 0) {
+      const pkgItem = cart.find((i) => i.itemType === 'package');
+      if (pkgItem) setSelectedPackageId(pkgItem.refId);
+      const svc: Record<string, number> = {};
+      cart.filter((i) => i.itemType === 'service').forEach((i) => { svc[i.refId] = i.quantity; });
+      if (Object.keys(svc).length) setSelectedServices(svc);
+    }
+    try {
+      const raw = localStorage.getItem('ertah-order-draft-v1');
+      if (raw) {
+        const d = JSON.parse(raw) as Record<string, unknown>;
+        if (Date.now() - Number(d.savedAt || 0) < 7 * 86400000) {
+          if (typeof d.customerName === 'string') setCustomerName((v) => v || d.customerName as string);
+          if (typeof d.customerPhone === 'string') setCustomerPhone((v) => v || d.customerPhone as string);
+          if (d.city === 'makkah' || d.city === 'jeddah') setCity(d.city);
+          if (typeof d.eventDate === 'string') setEventDate(d.eventDate);
+          if (typeof d.eventTime === 'string') setEventTime(d.eventTime);
+          if (typeof d.hallName === 'string') setHallName(d.hallName);
+          if (typeof d.guestCount === 'string') setGuestCount(d.guestCount);
+          if (typeof d.durationHours === 'string') setDurationHours(d.durationHours);
+          if (!initialPkgParam && typeof d.selectedPackageId === 'string') setSelectedPackageId(d.selectedPackageId);
+          if (!initialSvcParam && d.selectedServices && typeof d.selectedServices === 'object') setSelectedServices(d.selectedServices as Record<string, number>);
+          if (typeof d.notes === 'string') setNotes(d.notes);
+          setDraftRestored(true);
+        }
+      }
+    } catch { /* draft is best-effort */ }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  useEffect(() => {
+    if (submittedResult) return;
+    const t = setTimeout(() => {
+      try {
+        localStorage.setItem('ertah-order-draft-v1', JSON.stringify({
+          savedAt: Date.now(), customerName, customerPhone, city, eventDate, eventTime,
+          hallName, guestCount, durationHours, selectedPackageId, selectedServices, notes,
+        }));
+      } catch { /* ignore quota/private mode */ }
+    }, 600);
+    return () => clearTimeout(t);
+  }, [customerName, customerPhone, city, eventDate, eventTime, hallName, guestCount, durationHours, selectedPackageId, selectedServices, notes, submittedResult]);
 
   useEffect(() => {
     if (initialPkgParam) {
@@ -220,6 +266,30 @@ export const OrderPage: React.FC = () => {
     [chosenPackage, chosenPackagePrice, packageQuantity, chosenServiceLines, settings]
   );
 
+  const quote = useMemo(() => {
+    const adj = (settings.pricingAdjustments || {}) as Record<string, unknown>;
+    const num = (v: unknown) => Math.max(0, Number(v || 0) || 0);
+    const servicesSubtotal = chosenServiceLines.reduce((sum, l) => sum + (l.lineTotal || 0), 0);
+    const customDiscount = !chosenPackage && chosenServiceLines.length > 1
+      ? servicesSubtotal * Math.min(90, num(settings.customBundleDiscountPercent)) / 100 : 0;
+    const subtotal = depositPreview.totalAmount;
+    const guests = Math.max(0, Number(guestCount) || 0);
+    const guestExtra = Math.max(0, guests - num(adj.guestThreshold));
+    const guestAdjustment = subtotal * num(adj.guestPercentPer100) / 100 * (guestExtra / 100);
+    const durationExtra = Math.max(0, (Number(durationHours) || 0) - num(adj.baseDurationHours));
+    const durationAdjustment = subtotal * num(adj.durationPercentPerHour) / 100 * durationExtra;
+    const cityAdjustment = subtotal * num(city === 'makkah' ? adj.cityPercentMakkah : adj.cityPercentJeddah) / 100;
+    const adjustments = guestAdjustment + durationAdjustment + cityAdjustment;
+    const transport = num(city === 'makkah' ? settings.transportFeeMakkah : settings.transportFeeJeddah);
+    const taxable = Math.max(0, subtotal - customDiscount + adjustments + transport);
+    const tax = taxable * Math.min(100, num(settings.taxPercent)) / 100;
+    const total = taxable + tax;
+    const depositRatio = depositPreview.totalAmount > 0 ? depositPreview.depositRequired / depositPreview.totalAmount : 0;
+    const deposit = Math.min(total, depositPreview.depositRequired > 0 && settings.depositType === 'fixed'
+      ? depositPreview.depositRequired : total * depositRatio);
+    return { servicesSubtotal, customDiscount, guestAdjustment, durationAdjustment, cityAdjustment, transport, tax, total, deposit, remaining: Math.max(0, total - deposit) };
+  }, [settings, chosenPackage, chosenServiceLines, depositPreview, guestCount, durationHours, city]);
+
   const toggleService = (svcId: string) => {
     setSelectedServices((prev) => {
       const next = { ...prev };
@@ -292,7 +362,8 @@ export const OrderPage: React.FC = () => {
         eventDate: requiresSchedule ? eventDate : '',
         eventTime: requiresSchedule ? eventTime : '',
         hallName: requiresHall ? hallName.trim() : '',
-        guestCount: requiresGuestInfo ? Math.max(1, Number(guestCount) || 100) : null,
+        guestCount: Math.max(1, Number(guestCount) || 100),
+        durationHours: Math.max(1, Math.min(24, Number(durationHours) || 6)),
         packageId: chosenPackage?.id || '',
         packageQuantity: chosenPackage ? packageQuantity : 1,
         services: chosenServiceLines.map((l) => ({ id: l.svc.id, quantity: l.qty })),
@@ -309,6 +380,8 @@ export const OrderPage: React.FC = () => {
         companyWebsite,
       });
       setSubmittedResult(res);
+      try { localStorage.removeItem('ertah-order-draft-v1'); } catch { /* ignore */ }
+      clearCart();
       setPostReceiptError(null);
       showToast('تم إرسال طلبك بنجاح');
       window.scrollTo({ top: 0, behavior: 'smooth' });
@@ -564,7 +637,7 @@ export const OrderPage: React.FC = () => {
                     </button>
                   </div>
                   {receiptDataUrl && (
-                    <img
+                    <img loading="lazy" decoding="async"
                       src={receiptDataUrl}
                       alt="معاينة الإيصال"
                       className="max-h-36 rounded-xl border border-[#D4C2EB] p-1"
@@ -656,6 +729,18 @@ export const OrderPage: React.FC = () => {
         <p className="text-xs sm:text-sm text-[#5A4E6E]">
           اختاري الباقة أو الخدمات، أضيفي بياناتك، وأكّدي طلبك في خطوات سريعة.
         </p>
+      </div>
+
+      {draftRestored && (
+        <div className="rounded-2xl bg-[#F6F0FD] border border-[#D4C2EB] px-4 py-3 text-sm text-[#4C2C7A] flex flex-wrap items-center justify-between gap-2">
+          <span>استعدنا مسودة طلبك المحفوظة على هذا الجهاز.</span>
+          <button type="button" className="font-bold underline" onClick={() => { try { localStorage.removeItem('ertah-order-draft-v1'); } catch { /* ignore */ } setDraftRestored(false); }}>حذف المسودة</button>
+        </div>
+      )}
+      <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 text-xs text-[#4C2C7A]">
+        <div className="rounded-xl bg-white border border-[#E6D9F5] p-3"><strong>خصوصية المناسبة</strong><br />خدمات منع تصوير وتنظيم بفريق نسائي في مكة وجدة.</div>
+        <div className="rounded-xl bg-white border border-[#E6D9F5] p-3"><strong>سعر واضح قبل التأكيد</strong><br />تفصيل الخدمات والتوفير والعربون والمتبقي في الملخص.</div>
+        <div className="rounded-xl bg-white border border-[#E6D9F5] p-3"><strong>مراجعة بشرية</strong><br />لا يُؤكد الدفع تلقائياً؛ تراجع الإدارة الطلب والإيصال.</div>
       </div>
 
       {errorMsg && (
@@ -1016,6 +1101,14 @@ export const OrderPage: React.FC = () => {
                 </>
               )}
 
+              <div>
+                <label className="block text-xs font-bold text-[#2B1D42] mb-1">مدة المناسبة (ساعات)</label>
+                <input type="number" min={1} max={24} value={durationHours} onChange={(e) => setDurationHours(e.target.value)} className="w-full px-3.5 py-2 rounded-xl border border-[#D4C2EB] text-sm tabular-nums" />
+              </div>
+              <div>
+                <label className="block text-xs font-bold text-[#2B1D42] mb-1">عدد الحضور التقريبي</label>
+                <input type="number" min={1} max={10000} value={guestCount} onChange={(e) => setGuestCount(e.target.value)} className="w-full px-3.5 py-2 rounded-xl border border-[#D4C2EB] text-sm tabular-nums" />
+              </div>
               <div className="sm:col-span-2">
                 <label className="block text-xs font-bold text-[#2B1D42] mb-1">
                   ملاحظات (اختياري)
@@ -1061,6 +1154,11 @@ export const OrderPage: React.FC = () => {
                   </button>
                 );
               })}
+              <button type="button" disabled title="يتطلب ربط مزود دفع فعلي"
+                className="p-3.5 rounded-xl border border-dashed border-[#D4C2EB] text-right opacity-60 cursor-not-allowed">
+                <span className="text-xs sm:text-sm font-bold text-[#2B1D42]">دفع إلكتروني</span>
+                <span className="block text-[11px] text-[#6E6282] mt-1">{settings.onlinePaymentEnabled ? 'بانتظار إتمام ربط المزود' : 'غير مفعّل حالياً — مدى وApple Pay بعد ربط المزود'}</span>
+              </button>
             </div>
 
             {paymentMethod === 'bank_transfer' && (
@@ -1149,7 +1247,7 @@ export const OrderPage: React.FC = () => {
                     )}
                   </div>
                   {receiptDataUrl && (
-                    <img
+                    <img loading="lazy" decoding="async"
                       src={receiptDataUrl}
                       alt="معاينة الإيصال"
                       className="max-h-36 rounded-xl border border-[#D4C2EB] bg-white p-1"
@@ -1199,32 +1297,40 @@ export const OrderPage: React.FC = () => {
           )}
 
           <div className="border-t border-[#E6D9F5] pt-3.5 space-y-2 text-sm">
+            {[
+              ['خصم الباقة المخصصة', -quote.customDiscount],
+              ['تعديل عدد الحضور', quote.guestAdjustment],
+              ['تعديل المدة', quote.durationAdjustment],
+              ['تعديل المدينة', quote.cityAdjustment],
+              ['التنقل', quote.transport],
+              ['الضريبة', quote.tax],
+            ].filter(([, v]) => Number(v) !== 0).map(([label, v]) => (
+              <div key={String(label)} className="flex justify-between text-xs">
+                <span className="text-[#6E6282]">{label}</span>
+                <span className="font-bold tabular-nums">{Number(v) < 0 ? '−' : ''}{formatPrice(Math.abs(Number(v)))}</span>
+              </div>
+            ))}
             <div className="flex items-baseline justify-between">
-              <span className="font-bold text-[#2B1D42]">الإجمالي</span>
+              <span className="font-bold text-[#2B1D42]">الإجمالي النهائي</span>
               <span className="text-lg font-extrabold text-[#2B1D42] tabular-nums">
-                {depositPreview.totalAmount > 0
-                  ? formatPrice(depositPreview.totalAmount)
-                  : hasSelection
-                    ? 'يُحدَّد من الإدارة'
-                    : '0 ر.س'}
+                {quote.total > 0 ? formatPrice(quote.total) : hasSelection ? 'يُحدَّد من الإدارة' : '0 ر.س'}
               </span>
             </div>
-
-            {depositPreview.depositRequired > 0 && (
+            {quote.deposit > 0 && (
               <>
                 <div className="flex items-baseline justify-between text-[#5B3A8C] font-extrabold">
-                  <span>العربون المطلوب</span>
-                  <span className="text-lg tabular-nums">
-                    {formatPrice(depositPreview.depositRequired)}
-                  </span>
+                  <span>العربون المطلوب</span><span className="text-lg tabular-nums">{formatPrice(quote.deposit)}</span>
                 </div>
                 <div className="flex items-baseline justify-between text-xs text-[#6E6282]">
-                  <span>المتبقي بعد العربون</span>
-                  <span className="font-bold text-[#2B1D42] tabular-nums">
-                    {formatPrice(depositPreview.remainingAmount)}
-                  </span>
+                  <span>المتبقي بعد العربون</span><span className="font-bold text-[#2B1D42] tabular-nums">{formatPrice(quote.remaining)}</span>
                 </div>
               </>
+            )}
+            {Number(settings.quoteValidityDays || 0) > 0 && (
+              <p className="text-[11px] text-[#6E6282]">عرض السعر صالح لمدة {settings.quoteValidityDays} يوماً من إصداره.</p>
+            )}
+            {settings.cancellationPolicy && (
+              <details className="text-[11px] text-[#6E6282]"><summary className="cursor-pointer font-bold text-[#4C2C7A]">سياسة الإلغاء والاسترداد</summary><p className="mt-1 leading-relaxed">{settings.cancellationPolicy}</p></details>
             )}
           </div>
 

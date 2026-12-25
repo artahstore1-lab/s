@@ -462,6 +462,7 @@ Deno.serve(async (req) => {
     const eventTime = String(body.eventTime || '').trim().slice(0, 60);
     const hallName = String(body.hallName || '').trim().slice(0, 160);
     const guestCount = Number(body.guestCount);
+    const durationHours = Math.max(1, Math.min(24, Number(body.durationHours) || 6));
     const paymentMethod = String(body.paymentMethod || '').trim();
     const notes = String(body.notes || '').trim().slice(0, 2000);
     const packageId = String(body.packageId || '').trim().slice(0, 80);
@@ -563,7 +564,7 @@ Deno.serve(async (req) => {
       admin.from('package_services').select('*').order('sort_order', { ascending: true }),
       admin
         .from('store_settings')
-        .select('deposit_enabled, deposit_type, deposit_value')
+        .select('deposit_enabled, deposit_type, deposit_value, tax_percent, transport_fee_makkah, transport_fee_jeddah, quote_validity_days, custom_bundle_discount_percent, pricing_adjustments')
         .eq('id', 'main')
         .maybeSingle(),
     ]);
@@ -877,9 +878,30 @@ Deno.serve(async (req) => {
       depositSum = roundMoney(depositSum + Math.min(inheritPricedSum, rawStoreVal));
     }
 
-    const totalAmount = totalSum > 0 ? totalSum : 0;
-    const depositRequired =
-      totalAmount > 0 ? Math.min(totalAmount, roundMoney(Math.max(0, depositSum))) : 0;
+    const baseTotalAmount = totalSum > 0 ? totalSum : 0;
+    const baseDepositRequired =
+      baseTotalAmount > 0 ? Math.min(baseTotalAmount, roundMoney(Math.max(0, depositSum))) : 0;
+    const qnum = (v: unknown) => Math.max(0, Number(v || 0) || 0);
+    const qadj = (storeRow?.pricing_adjustments || {}) as Record<string, unknown>;
+    const servicesSubtotal = serviceLines.reduce((sum, l) => sum + (l.lineTotal || 0), 0);
+    const customDiscount = !packageId && serviceLines.length > 1
+      ? roundMoney(servicesSubtotal * Math.min(90, qnum(storeRow?.custom_bundle_discount_percent)) / 100) : 0;
+    const guestAdjustment = roundMoney(baseTotalAmount * qnum(qadj.guestPercentPer100) / 100 *
+      (Math.max(0, (Number.isFinite(guestCount) ? guestCount : 0) - qnum(qadj.guestThreshold)) / 100));
+    const durationAdjustment = roundMoney(baseTotalAmount * qnum(qadj.durationPercentPerHour) / 100 *
+      Math.max(0, durationHours - qnum(qadj.baseDurationHours)));
+    const cityAdjustment = roundMoney(baseTotalAmount *
+      qnum(city === 'makkah' ? qadj.cityPercentMakkah : qadj.cityPercentJeddah) / 100);
+    const transport = roundMoney(qnum(city === 'makkah' ? storeRow?.transport_fee_makkah : storeRow?.transport_fee_jeddah));
+    const taxable = Math.max(0, baseTotalAmount - customDiscount + guestAdjustment + durationAdjustment + cityAdjustment + transport);
+    const tax = roundMoney(taxable * Math.min(100, qnum(storeRow?.tax_percent)) / 100);
+    const totalAmount = baseTotalAmount > 0 ? roundMoney(taxable + tax) : 0;
+    const depositRequired = baseTotalAmount > 0
+      ? Math.min(totalAmount, storeDepType === 'fixed' ? baseDepositRequired
+        : roundMoney(totalAmount * baseDepositRequired / baseTotalAmount)) : 0;
+    const quoteDays = Math.min(365, Math.floor(qnum(storeRow?.quote_validity_days)));
+    const quote = { customDiscount, guestAdjustment, durationAdjustment, cityAdjustment, transport, tax, total: totalAmount,
+      validUntil: quoteDays > 0 ? new Date(Date.now() + quoteDays * 86400000).toISOString() : null };
 
     // 3. DB Sliding-window rate limit + duplicate submission check (fail-closed)
     const ipHash = await sha256Hex(getClientIp(req));
@@ -1000,6 +1022,9 @@ Deno.serve(async (req) => {
         event_time: eventTime,
         hall_name: hallName,
         guest_count: validGuestCount,
+        duration_hours: durationHours,
+        quote_breakdown: quote,
+        quote_valid_until: quote.validUntil,
         package_id: packageId,
         package_name: chosenPkgName,
         package_price: chosenPkgPrice,
@@ -1010,7 +1035,7 @@ Deno.serve(async (req) => {
         total_amount: totalAmount > 0 ? totalAmount : hasUnpricedItems ? null : 0,
         deposit_required: depositRequired,
         paid_amount: 0,
-        remaining_amount: totalAmount,
+        remaining_amount: Math.max(0, totalAmount - depositRequired),
         deposit_status: depositStatus,
         has_unpriced_items: hasUnpricedItems,
         order_kind: orderKind,

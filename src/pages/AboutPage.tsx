@@ -10,7 +10,7 @@ export const AboutPage: React.FC = () => {
     <div className="max-w-5xl mx-auto px-4 sm:px-6 py-12 space-y-10">
       <div className="bg-white rounded-3xl border border-[#E9DFF5] overflow-hidden">
         <div className="aspect-[16/7] w-full bg-[#F4EFF9]">
-          <img
+          <img loading="lazy" decoding="async"
             src="/src/assets/images/service_privacy_team_1796011899462.jpg"
             alt="عن ارتاح لخدمات الخصوصية وتنظيم المناسبات"
             referrerPolicy="no-referrer"

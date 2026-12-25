@@ -96,7 +96,7 @@ export const PackageCard: React.FC<{ pkg: PackageItem; showcase?: boolean }> = (
       allowQuantity: false,
       imageUrl: pkg.imageUrl,
     });
-    navigate('/checkout');
+    navigate(`/order?package=${encodeURIComponent(pkg.id)}`);
   };
 
   const citiesText =

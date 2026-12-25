@@ -152,7 +152,7 @@ export const CartPage: React.FC = () => {
             <button
               type="button"
               disabled={cartHasUnavailable || cartTotal <= 0}
-              onClick={() => navigate('/checkout')}
+              onClick={() => navigate('/order')}
               className="w-full py-3 rounded-xl bg-[#6D4C9E] text-white font-semibold text-sm hover:bg-[#5B3A8C] disabled:opacity-50 disabled:cursor-not-allowed inline-flex items-center justify-center gap-2"
             >
               <span>الانتقال إلى إتمام الحجز</span>

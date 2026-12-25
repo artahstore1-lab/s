@@ -66,6 +66,7 @@ import type {
   ResendDomainStatus,
   ReviewItem,
   ServiceItem,
+  StaffAssignment,
   StaffMember,
   StoreBankDetails,
   StoreSettings,
@@ -333,6 +334,16 @@ export function mapSettingsRow(row: any): StoreSettings {
     aboutContent: row.about_content || '',
     bookingPolicy: row.booking_policy || '',
     cancellationPolicy: row.cancellation_policy || '',
+    taxPercent: Number(row.tax_percent || 0),
+    transportFeeMakkah: Number(row.transport_fee_makkah || 0),
+    transportFeeJeddah: Number(row.transport_fee_jeddah || 0),
+    quoteValidityDays: Number(row.quote_validity_days || 0),
+    customBundleDiscountPercent: Number(row.custom_bundle_discount_percent || 0),
+    pricingAdjustments:
+      row.pricing_adjustments && typeof row.pricing_adjustments === 'object'
+        ? row.pricing_adjustments
+        : {},
+    onlinePaymentEnabled: Boolean(row.online_payment_enabled),
     termsOfUse: row.terms_of_use || '',
     privacyPolicy: row.privacy_policy || '',
     updatedAt: row.updated_at,
@@ -934,6 +945,33 @@ export async function fetchAllStaff(): Promise<StaffMember[]> {
   return (data || []).map(mapStaffRow);
 }
 
+export async function fetchStaffAssignments(): Promise<StaffAssignment[]> {
+  const supabase = requireSupabase();
+  const { data, error } = await supabase.from('staff_assignments').select('*').order('starts_at');
+  if (error) throw new Error(error.message);
+  return (data || []).map((r: Record<string, string>) => ({
+    id: r.id, staffId: r.staff_id, packageOrderId: r.package_order_id, bookingId: r.booking_id,
+    startsAt: r.starts_at, endsAt: r.ends_at, status: r.status as StaffAssignment['status'], role: r.role || '', notes: r.notes || '', createdAt: r.created_at,
+  }));
+}
+
+export async function adminCreateStaffAssignment(input: Omit<StaffAssignment, 'id' | 'createdAt'>, adminUid: string): Promise<void> {
+  const supabase = requireSupabase();
+  const { error } = await supabase.from('staff_assignments').insert({
+    id: generateId('asg'), staff_id: input.staffId,
+    package_order_id: input.packageOrderId || null, booking_id: input.bookingId || null,
+    starts_at: input.startsAt, ends_at: input.endsAt, status: input.status,
+    role: input.role || '', notes: input.notes || '', assigned_by: adminUid,
+  });
+  if (error) throw new Error(error.message);
+}
+
+export async function adminCancelStaffAssignment(id: string): Promise<void> {
+  const supabase = requireSupabase();
+  const { error } = await supabase.from('staff_assignments').update({ status: 'cancelled' }).eq('id', id);
+  if (error) throw new Error(error.message);
+}
+
 export async function fetchAllAuditLogs(): Promise<AuditLog[]> {
   const supabase = requireSupabase();
   const { data, error } = await supabase
@@ -1382,6 +1420,13 @@ export async function adminSaveStoreSettings(
       about_content: settings.aboutContent || '',
       booking_policy: settings.bookingPolicy || '',
       cancellation_policy: settings.cancellationPolicy || '',
+      tax_percent: Math.max(0, Math.min(100, Number(settings.taxPercent || 0))),
+      transport_fee_makkah: Math.max(0, Number(settings.transportFeeMakkah || 0)),
+      transport_fee_jeddah: Math.max(0, Number(settings.transportFeeJeddah || 0)),
+      quote_validity_days: Math.max(0, Math.min(365, Math.floor(Number(settings.quoteValidityDays || 0)))),
+      custom_bundle_discount_percent: Math.max(0, Math.min(90, Number(settings.customBundleDiscountPercent || 0))),
+      pricing_adjustments: settings.pricingAdjustments || {},
+      online_payment_enabled: Boolean(settings.onlinePaymentEnabled),
       terms_of_use: settings.termsOfUse || '',
       privacy_policy: settings.privacyPolicy || '',
     },
@@ -1564,6 +1609,7 @@ export interface SubmitPackageOrderInput {
   eventTime?: string;
   hallName?: string;
   guestCount?: number | null;
+  durationHours?: number;
   packageId?: string;
   packageQuantity?: number;
   services?: Array<{ id: string; quantity: number }>;

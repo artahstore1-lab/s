@@ -150,7 +150,7 @@ export const HomePage: React.FC = () => {
           className="relative rounded-[26px] sm:rounded-[32px] overflow-hidden border border-[#E5D7F4] shadow-[0_12px_36px_rgba(91,58,140,0.12)] cursor-pointer select-none min-h-[290px] sm:min-h-[390px] lg:min-h-[440px] flex items-center"
         >
           {/* Slide Image */}
-          <img
+          <img loading="lazy" decoding="async"
             src={
               safeImageUrl(activeBanner.imageUrl) ||
               safeImageUrl(settings.heroImageUrl) ||
@@ -417,7 +417,7 @@ export const HomePage: React.FC = () => {
             to={safeInternalPath(promoBanner.targetLink, '/checkout')}
             className="group relative block rounded-[24px] overflow-hidden shadow-[0_12px_32px_rgba(91,58,140,0.2)] border border-[#7E5BB3]/40 min-h-[150px] sm:min-h-[175px]"
           >
-            <img
+            <img loading="lazy" decoding="async"
               src={safeImageUrl(promoBanner.imageUrl) || '/src/assets/images/hero_ertah_wedding_1796011897173.jpg'}
               alt={promoBanner.title}
               referrerPolicy="no-referrer"

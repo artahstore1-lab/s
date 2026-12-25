@@ -13,12 +13,16 @@ import {
   markNotificationRead,
 } from '../../lib/storeApi';
 import type { BankTransferRecord, Booking, PackageOrderRecord } from '../../types/ertah';
+import { buildFinancialReport, filterAdminOrders, ordersToCsv, summarizeDailyOperations } from '../../lib/adminOps';
 
 export const AdminDashboardPage: React.FC = () => {
   const { packages, services, notifications } = useApp();
   const [bookings, setBookings] = useState<Booking[]>([]);
   const [packageOrders, setPackageOrders] = useState<PackageOrderRecord[]>([]);
   const [transfers, setTransfers] = useState<BankTransferRecord[]>([]);
+  const [opsQuery, setOpsQuery] = useState('');
+  const [opsCity, setOpsCity] = useState('');
+  const [opsStatus, setOpsStatus] = useState('');
 
   const loadData = useCallback(async () => {
     try {
@@ -156,6 +160,26 @@ export const AdminDashboardPage: React.FC = () => {
     [bookings, packageOrders, stats.makkahCount, stats.jeddahCount]
   );
 
+  const allOpsOrders = useMemo(() => [
+    ...bookings.map((b) => ({ ...b, reference: b.referenceNumber, items: b.itemsSummary })),
+    ...packageOrders.map((o) => ({ ...o, reference: o.orderNumber, items: [
+      ...(o.packageName ? [{ itemType: 'package', refId: o.packageId, name: o.packageName, quantity: o.packageQuantity, lineTotal: (o.packagePrice || 0) * o.packageQuantity }] : []),
+      ...(o.servicesItems || []).map((i) => ({ itemType: 'service', refId: i.id, name: i.name, quantity: i.quantity, lineTotal: i.lineTotal })),
+    ] })),
+  ], [bookings, packageOrders]);
+  const filteredOps = useMemo(() => filterAdminOrders(allOpsOrders as never, {
+    query: opsQuery, city: opsCity || undefined, status: opsStatus || undefined,
+  }), [allOpsOrders, opsQuery, opsCity, opsStatus]);
+  const dailyOps = useMemo(() => summarizeDailyOperations(allOpsOrders as never, { date: today }), [allOpsOrders, today]);
+  const financial = useMemo(() => buildFinancialReport(filteredOps as never), [filteredOps]);
+  const exportCsv = () => {
+    const csv = ordersToCsv(filteredOps as never);
+    const url = URL.createObjectURL(new Blob([csv], { type: 'text/csv;charset=utf-8' }));
+    const a = document.createElement('a');
+    a.href = url; a.download = `ertah-orders-${today}.csv`; a.click();
+    URL.revokeObjectURL(url);
+  };
+
   const unpricedPackages = packages.filter((p) => !p.isActive || p.price === null || p.price <= 0).length;
   const unpricedServices = services.filter((s) => !s.isActive || s.price === null || s.price <= 0).length;
 
@@ -233,6 +257,38 @@ export const AdminDashboardPage: React.FC = () => {
           </div>
         ))}
       </div>
+
+      <section className="bg-white rounded-2xl border border-[#E9DFF5] p-6 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <h2 className="text-base font-bold text-[#1E162B]">تشغيل اليوم والتقارير المالية</h2>
+          <button type="button" onClick={exportCsv} className="px-4 py-2 rounded-xl bg-[#6D4C9E] text-white text-xs font-bold">تصدير CSV</button>
+        </div>
+        <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
+          <div className="rounded-xl bg-[#FAF7FE] p-3">مناسبات اليوم<br /><strong className="text-lg tabular-nums">{dailyOps.activeOrders}</strong></div>
+          <div className="rounded-xl bg-[#FAF7FE] p-3">طلبات جديدة اليوم<br /><strong className="text-lg tabular-nums">{dailyOps.createdOrders}</strong></div>
+          <div className="rounded-xl bg-[#FAF7FE] p-3">بانتظار التحقق<br /><strong className="text-lg tabular-nums">{dailyOps.needsAttention.pendingVerificationOrderIds.length}</strong></div>
+          <div className="rounded-xl bg-[#FAF7FE] p-3">متبقي اليوم<br /><strong className="text-lg tabular-nums">{formatPrice(dailyOps.remainingAmount)}</strong></div>
+        </div>
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+          <input value={opsQuery} onChange={(e) => setOpsQuery(e.target.value)} placeholder="بحث برقم الطلب أو العميل أو الجوال" className="px-3 py-2 rounded-xl border border-[#D4C2EB] text-sm" />
+          <select value={opsCity} onChange={(e) => setOpsCity(e.target.value)} className="px-3 py-2 rounded-xl border border-[#D4C2EB] text-sm bg-white">
+            <option value="">كل المدن</option><option value="makkah">مكة المكرمة</option><option value="jeddah">جدة</option>
+          </select>
+          <select value={opsStatus} onChange={(e) => setOpsStatus(e.target.value)} className="px-3 py-2 rounded-xl border border-[#D4C2EB] text-sm bg-white">
+            <option value="">كل الحالات</option>
+            {[...new Set(allOpsOrders.map((o) => o.status))].map((st) => <option key={st} value={st}>{st}</option>)}
+          </select>
+        </div>
+        <p className="text-xs text-[#6E6282]">النتائج: {filteredOps.length} · إجمالي: {formatPrice(financial.grossAmount)} · مدفوع: {formatPrice(financial.paidAmount)} · متبقي: {formatPrice(financial.remainingAmount)} · متوسط الطلب: {formatPrice(financial.averageOrderValue)}</p>
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-4 text-xs">
+          {([['حسب المدينة', financial.byCity], ['حسب الباقة', financial.byPackage], ['حسب الخدمة', financial.byService]] as const).map(([title, rows]) => (
+            <div key={title}><h3 className="font-bold mb-2">{title}</h3>
+              {rows.slice(0, 8).map((r) => <div key={r.key} className="flex justify-between border-b border-[#F4EFF9] py-1"><span>{r.label} ({r.orderCount})</span><strong className="tabular-nums">{formatPrice(r.grossAmount)}</strong></div>)}
+              {rows.length === 0 && <p className="text-[#6E6282]">لا بيانات</p>}
+            </div>
+          ))}
+        </div>
+      </section>
 
       {/* Charts + Notifications */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">

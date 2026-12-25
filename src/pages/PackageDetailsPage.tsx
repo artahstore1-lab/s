@@ -88,7 +88,7 @@ export const PackageDetailsPage: React.FC = () => {
       allowQuantity: false,
       imageUrl: pkg.imageUrl,
     });
-    navigate('/checkout');
+    navigate(`/order?package=${encodeURIComponent(pkg.id)}`);
   };
 
   return (

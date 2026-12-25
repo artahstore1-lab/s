@@ -3,11 +3,15 @@ import { Plus, Trash2 } from 'lucide-react';
 import { useApp } from '../../context/AppContext';
 import { initSupabaseClient } from '../../lib/supabase';
 import {
+  adminCancelStaffAssignment,
+  adminCreateStaffAssignment,
   adminDeleteStaff,
+  adminFetchPackageOrders,
   adminSaveAvailability,
   adminSaveStaff,
   fetchAllBookings,
   fetchAllStaff,
+  fetchStaffAssignments,
   generateId,
   getTodayIsoDate,
 } from '../../lib/storeApi';
@@ -17,6 +21,8 @@ import {
   TIME_SLOTS,
   type Booking,
   type CityCode,
+  type PackageOrderRecord,
+  type StaffAssignment,
   type StaffMember,
 } from '../../types/ertah';
 
@@ -24,6 +30,12 @@ export const AdminCalendarPage: React.FC = () => {
   const { availability, user, refreshCatalog, showToast } = useApp();
   const [bookings, setBookings] = useState<Booking[]>([]);
   const [staff, setStaff] = useState<StaffMember[]>([]);
+  const [orders, setOrders] = useState<PackageOrderRecord[]>([]);
+  const [assignments, setAssignments] = useState<StaffAssignment[]>([]);
+  const [assignStaffId, setAssignStaffId] = useState('');
+  const [assignTarget, setAssignTarget] = useState('');
+  const [assignStart, setAssignStart] = useState('');
+  const [assignEnd, setAssignEnd] = useState('');
 
   const [viewMode, setViewMode] = useState<'daily' | 'weekly' | 'monthly'>('daily');
   const [selectedCity, setSelectedCity] = useState<CityCode>('jeddah');
@@ -38,9 +50,15 @@ export const AdminCalendarPage: React.FC = () => {
 
   const loadData = useCallback(async () => {
     try {
-      const [b, s] = await Promise.all([fetchAllBookings(), fetchAllStaff()]);
+      const [b, s, o, a] = await Promise.all([
+        fetchAllBookings(), fetchAllStaff(),
+        adminFetchPackageOrders().catch(() => [] as PackageOrderRecord[]),
+        fetchStaffAssignments().catch(() => [] as StaffAssignment[]),
+      ]);
       setBookings(b);
       setStaff(s);
+      setOrders(o);
+      setAssignments(a);
     } catch (err) {
       console.error('Admin calendar load error:', err);
     }
@@ -133,6 +151,32 @@ export const AdminCalendarPage: React.FC = () => {
     await loadData();
     setNewStaffName('');
     showToast('تمت إضافة الموظفة إلى جدول الموارد');
+  };
+
+  const handleAssign = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!user || !assignStaffId || !assignTarget || !assignStart || !assignEnd) return;
+    if (new Date(assignEnd) <= new Date(assignStart)) { showToast('وقت الانتهاء يجب أن يكون بعد البدء'); return; }
+    const conflict = assignments.some((a) => a.staffId === assignStaffId &&
+      ['assigned', 'confirmed'].includes(a.status) &&
+      new Date(assignStart) < new Date(a.endsAt) && new Date(assignEnd) > new Date(a.startsAt));
+    if (conflict) { showToast('تعارض: الموظفة مسندة لمناسبة متداخلة زمنياً'); return; }
+    const [kind, id] = assignTarget.split(':');
+    try {
+      await adminCreateStaffAssignment({
+        staffId: assignStaffId,
+        bookingId: kind === 'booking' ? id : null,
+        packageOrderId: kind === 'order' ? id : null,
+        startsAt: new Date(assignStart).toISOString(),
+        endsAt: new Date(assignEnd).toISOString(),
+        status: 'assigned',
+        role: staff.find((m) => m.id === assignStaffId)?.role || '',
+      }, user.uid);
+      await loadData();
+      showToast('تم إسناد الموظفة بنجاح');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'تعذر الإسناد؛ تأكد من تطبيق migration 008');
+    }
   };
 
   return (
@@ -288,6 +332,33 @@ export const AdminCalendarPage: React.FC = () => {
           )}
         </section>
       </div>
+
+      <section className="bg-white rounded-2xl border border-[#E9DFF5] p-6 space-y-4">
+        <h2 className="text-base font-bold text-[#1E162B]">إسناد الطاقم للمناسبات</h2>
+        <form onSubmit={handleAssign} className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
+          <select required value={assignStaffId} onChange={(e) => setAssignStaffId(e.target.value)} className="px-3 py-2 rounded-xl border border-[#D4C2EB] text-sm bg-white">
+            <option value="">اختر الموظفة</option>
+            {staff.filter((m) => m.isActive).map((m) => <option key={m.id} value={m.id}>{m.name} — {m.role}</option>)}
+          </select>
+          <select required value={assignTarget} onChange={(e) => setAssignTarget(e.target.value)} className="px-3 py-2 rounded-xl border border-[#D4C2EB] text-sm bg-white">
+            <option value="">اختر الحجز/الطلب</option>
+            {bookings.filter((b) => b.status !== 'cancelled').map((b) => <option key={b.id} value={`booking:${b.id}`}>حجز {b.referenceNumber} — {b.eventDate}</option>)}
+            {orders.filter((o) => !['cancelled', 'rejected'].includes(o.status)).map((o) => <option key={o.id} value={`order:${o.id}`}>طلب {o.orderNumber} — {o.eventDate}</option>)}
+          </select>
+          <input required type="datetime-local" value={assignStart} onChange={(e) => setAssignStart(e.target.value)} className="px-3 py-2 rounded-xl border border-[#D4C2EB] text-sm" />
+          <input required type="datetime-local" value={assignEnd} onChange={(e) => setAssignEnd(e.target.value)} className="px-3 py-2 rounded-xl border border-[#D4C2EB] text-sm" />
+          <button type="submit" className="px-4 py-2 rounded-xl bg-[#6D4C9E] text-white text-sm font-semibold">إسناد</button>
+        </form>
+        <div className="space-y-2">
+          {assignments.filter((a) => a.status !== 'cancelled').map((a) => (
+            <div key={a.id} className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#E9DFF5] p-3 text-xs">
+              <span>{staff.find((m) => m.id === a.staffId)?.name || a.staffId} · {new Date(a.startsAt).toLocaleString('ar-SA')} ← {new Date(a.endsAt).toLocaleString('ar-SA')}</span>
+              <button type="button" className="text-red-600 font-bold" onClick={async () => { await adminCancelStaffAssignment(a.id); await loadData(); }}>إلغاء الإسناد</button>
+            </div>
+          ))}
+          {assignments.length === 0 && <p className="text-xs text-[#6E6282]">لا إسنادات بعد (تتطلب migration 008 عند النشر).</p>}
+        </div>
+      </section>
 
       {/* Staff / Resources Management */}
       <section className="bg-white rounded-2xl border border-[#E9DFF5] p-6 space-y-4">

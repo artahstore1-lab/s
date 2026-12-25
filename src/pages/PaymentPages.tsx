@@ -81,7 +81,7 @@ export const PaymentSelectPage: React.FC = () => {
 
       <div className="flex gap-3">
         <Link
-          to="/checkout"
+          to="/order"
           className="px-6 py-3 rounded-xl bg-[#6D4C9E] text-white text-sm font-semibold hover:bg-[#5B3A8C]"
         >
           الانتقال لإتمام الحجز
@@ -353,7 +353,7 @@ export const TransferUploadPage: React.FC = () => {
           {receiptDataUrl && (
             <div className="mt-4 space-y-2">
               <p className="text-xs font-semibold text-[#15803D]">معاينة الإيصال المرفق:</p>
-              <img
+              <img loading="lazy" decoding="async"
                 src={receiptDataUrl}
                 alt="معاينة إيصال التحويل"
                 className="max-h-64 rounded-xl border border-[#E9DFF5]"

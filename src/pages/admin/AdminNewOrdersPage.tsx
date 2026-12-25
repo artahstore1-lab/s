@@ -774,7 +774,7 @@ export const AdminNewOrdersPage: React.FC = () => {
                 </div>
                 {selected.receiptPath ? (
                   receiptUrl ? (
-                    <img
+                    <img loading="lazy" decoding="async"
                       src={receiptUrl}
                       alt="إيصال التحويل البنكي"
                       className="w-full max-h-72 object-contain rounded-xl border border-[#D4C2EB] bg-white"

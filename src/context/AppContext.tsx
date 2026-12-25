@@ -4,7 +4,6 @@ import {
   DEFAULT_STORE_SETTINGS,
   INITIAL_FAQS,
   INITIAL_PACKAGES,
-  INITIAL_REVIEWS,
   INITIAL_SERVICES,
 } from '../data/seedCatalog';
 import {
@@ -114,7 +113,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [packageServices, setPackageServices] = useState<PackageServiceLink[]>([]);
   const [services, setServices] = useState<ServiceItem[]>(INITIAL_SERVICES as ServiceItem[]);
   const [faqs, setFaqs] = useState<FaqItem[]>(INITIAL_FAQS as FaqItem[]);
-  const [reviews, setReviews] = useState<ReviewItem[]>(INITIAL_REVIEWS as ReviewItem[]);
+  const [reviews, setReviews] = useState<ReviewItem[]>([]);
   const [availability, setAvailability] = useState<AvailabilityDay[]>([]);
   const [settings, setSettings] = useState<StoreSettings>(DEFAULT_STORE_SETTINGS);
 

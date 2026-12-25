@@ -297,7 +297,7 @@ export const CheckoutPage: React.FC = () => {
           <section className="bg-white rounded-[22px] border border-[#E6D9F5] p-4 sm:p-6 space-y-4">
             <div className="flex items-center justify-between">
               <h2 className="text-base sm:text-lg font-extrabold text-[#2B1D42]">1. ملخص الطلب</h2>
-              <Link to="/cart" className="text-xs font-semibold text-[#6D4C9E] hover:underline">
+              <Link to="/order" className="text-xs font-semibold text-[#6D4C9E] hover:underline">
                 تعديل السلة
               </Link>
             </div>

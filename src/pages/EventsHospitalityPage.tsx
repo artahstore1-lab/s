@@ -38,7 +38,7 @@ export const EventsHospitalityPage: React.FC = () => {
           </div>
         </div>
         <div className="lg:col-span-6 min-h-[280px]">
-          <img
+          <img loading="lazy" decoding="async"
             src="/src/assets/images/service_bridal_usher_1796011899197.jpg"
             alt="تنظيم المناسبات والضيافة ارتاح"
             referrerPolicy="no-referrer"

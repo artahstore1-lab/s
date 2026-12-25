@@ -31,7 +31,7 @@
 
 ### ب) متغيرات التشغيل غير السرية (Runtime Variables — Text)
 تُضاف في **Settings → Variables and Secrets** على Worker (أو من CLI):
-- `APP_URL` = رابط المتجر النهائي على Cloudflare أو النطاق المخصص (مثال: `https://ertah-store.<subdomain>.workers.dev` أو `https://ertah.sa`) — *مهم لروابط الطلبات داخل الإيميلات*.
+- `APP_URL` = رابط المتجر النهائي على Cloudflare أو النطاق المخصص (مثال: `https://s.<subdomain>.workers.dev` أو `https://ertah.sa`) — *مهم لروابط الطلبات داخل الإيميلات*.
 - `SUPABASE_URL` = نفس رابط مشروع Supabase
 - `SUPABASE_ANON_KEY` = نفس مفتاح `anon` العام
 - `EMAIL_PROVIDER` = `resend` *(ملاحظة: خادم Cloudflare Workers يعتمد Resend HTTP API لأن اتصالات SMTP المباشرة غير مدعومة في Workers)*.

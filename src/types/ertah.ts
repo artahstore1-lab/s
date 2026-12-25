@@ -9,7 +9,7 @@ export type BookingStatus =
   | 'completed'
   | 'cancelled';
 
-export type PaymentMethod = 'cash' | 'bank_transfer';
+export type PaymentMethod = 'cash' | 'bank_transfer' | 'online';
 
 export type PaymentStatus =
   | 'unpaid'
@@ -270,6 +270,19 @@ export interface StaffMember {
   updatedAt?: unknown;
 }
 
+export interface StaffAssignment {
+  id: string;
+  staffId: string;
+  packageOrderId?: string | null;
+  bookingId?: string | null;
+  startsAt: string;
+  endsAt: string;
+  status: 'assigned' | 'confirmed' | 'completed' | 'cancelled' | 'no_show';
+  role?: string;
+  notes?: string;
+  createdAt?: unknown;
+}
+
 export interface AppNotification {
   id: string;
   targetRole: 'user' | 'admin';
@@ -352,6 +365,13 @@ export interface StoreSettings {
   aboutContent?: string;
   bookingPolicy?: string;
   cancellationPolicy?: string;
+  taxPercent?: number;
+  transportFeeMakkah?: number;
+  transportFeeJeddah?: number;
+  quoteValidityDays?: number;
+  customBundleDiscountPercent?: number;
+  pricingAdjustments?: Record<string, unknown>;
+  onlinePaymentEnabled?: boolean;
   termsOfUse?: string;
   privacyPolicy?: string;
   updatedAt?: unknown;
@@ -413,6 +433,7 @@ export const PAYMENT_KIND_LABELS: Record<PaymentKind, string> = {
 export const PAYMENT_METHOD_LABELS: Record<PaymentMethod, string> = {
   cash: 'الدفع النقدي (كاش)',
   bank_transfer: 'التحويل البنكي',
+  online: 'الدفع الإلكتروني (عند تفعيل المزود)',
 };
 
 export const PRICING_TYPE_LABELS: Record<PricingType, string> = {

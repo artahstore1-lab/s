@@ -66,6 +66,7 @@ import {
   safePublicError,
 } from './security';
 import { calculateBundlePricing } from '../shared/packagePricing';
+import { applyQuoteAdjustments } from './quoteAdjustments';
 
 const ROOT_ADMIN_EMAIL = 'artah.store1@gmail.com';
 
@@ -1059,6 +1060,7 @@ export function createApiApp(options: ApiAppOptions = {}) {
       const eventTime = String(body.eventTime || '').trim().slice(0, 60);
       const hallName = String(body.hallName || '').trim().slice(0, 160);
       const guestCount = Number(body.guestCount);
+      const durationHours = Math.max(1, Math.min(24, Number(body.durationHours) || 6));
       const paymentMethod = String(body.paymentMethod || '').trim();
       const notes = String(body.notes || '').trim().slice(0, 2000);
       const packageId = String(body.packageId || '').trim().slice(0, 80);
@@ -1154,7 +1156,7 @@ export function createApiApp(options: ApiAppOptions = {}) {
         admin.from('package_services').select('*').order('sort_order', { ascending: true }),
         admin
           .from('store_settings')
-          .select('deposit_enabled, deposit_type, deposit_value')
+          .select('deposit_enabled, deposit_type, deposit_value, tax_percent, transport_fee_makkah, transport_fee_jeddah, quote_validity_days, custom_bundle_discount_percent, pricing_adjustments')
           .eq('id', 'main')
           .maybeSingle(),
       ]);
@@ -1348,6 +1350,26 @@ export function createApiApp(options: ApiAppOptions = {}) {
         );
       }
 
+      const quote = applyQuoteAdjustments({
+        subtotal: financials.totalAmount,
+        servicesSubtotal: serviceLines.reduce((sum, l) => sum + (l.lineTotal || 0), 0),
+        hasPackage: Boolean(packageId),
+        serviceLineCount: serviceLines.length,
+        city, guestCount: Number.isFinite(guestCount) ? guestCount : 0, durationHours,
+        settings: storeRow as Record<string, unknown> | null,
+      });
+      if (financials.totalAmount > 0 && quote.total !== financials.totalAmount) {
+        const ratio = financials.depositRequired / financials.totalAmount;
+        const isFixedDeposit = storeRow?.deposit_type === 'fixed';
+        financials = {
+          ...financials,
+          totalAmount: quote.total,
+          depositRequired: Math.min(quote.total, isFixedDeposit ? financials.depositRequired : Math.round(quote.total * ratio * 100) / 100),
+        };
+        financials.remainingAmount = Math.max(0, financials.totalAmount - financials.depositRequired);
+        financials.initialPaymentAmount = financials.depositRequired > 0 ? financials.depositRequired : financials.totalAmount;
+      }
+
       if (financials.requiresSchedule && (!eventDate || !eventTime)) {
         return c.json({ error: 'يرجى تحديد تاريخ ووقت المناسبة.' }, 400);
       }
@@ -1466,6 +1488,9 @@ export function createApiApp(options: ApiAppOptions = {}) {
         event_time: eventTime,
         hall_name: hallName,
         guest_count: validGuestCount,
+        duration_hours: durationHours,
+        quote_breakdown: quote,
+        quote_valid_until: quote.validUntil,
         package_id: packageId,
         package_name: chosenPkgName,
         package_price: chosenPkgPrice,
@@ -1509,6 +1534,26 @@ export function createApiApp(options: ApiAppOptions = {}) {
       }
 
       const orderRecord = mapPackageOrderRow(createdRow);
+      // Durable notification outbox (migration 008); best-effort so a missing
+      // table pre-migration never blocks order creation.
+      await admin.from('notification_outbox').insert([
+        {
+          id: `ntf-${randomHex(16)}`, channel: 'in_app', template_key: 'order_created_admin',
+          recipient: 'admin', payload: { orderId, orderNumber },
+          dedupe_key: `order_created_admin:${orderId}`,
+        },
+        {
+          id: `ntf-${randomHex(16)}`, channel: 'whatsapp', template_key: 'order_created_customer',
+          recipient: customerPhone, payload: { orderId, orderNumber },
+          dedupe_key: `order_created_customer:${orderId}`,
+        },
+        ...(eventDate ? [{
+          id: `ntf-${randomHex(16)}`, channel: 'whatsapp', template_key: 'event_reminder_customer',
+          recipient: customerPhone, payload: { orderId, orderNumber, eventDate, eventTime },
+          dedupe_key: `event_reminder:${orderId}`,
+          scheduled_at: new Date(`${eventDate}T00:00:00Z`).toISOString(),
+        }] : []),
+      ]).then(() => undefined, () => undefined);
 
       // Record initial payment / deposit entry in unified `public.payments` ledger (NEVER marked paid)
       if (financials.totalAmount > 0) {

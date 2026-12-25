@@ -511,7 +511,7 @@ export const AdminPaymentsPage: React.FC = () => {
             </div>
 
             {receiptSignedUrl ? (
-              <img
+              <img loading="lazy" decoding="async"
                 src={receiptSignedUrl}
                 alt="إيصال التحويل"
                 className="w-full max-h-80 object-contain rounded-xl border border-[#E9DFF5] bg-[#FCFBFD]"
@@ -575,7 +575,7 @@ export const AdminPaymentsPage: React.FC = () => {
             </div>
 
             {orderReceiptUrl ? (
-              <img
+              <img loading="lazy" decoding="async"
                 src={orderReceiptUrl}
                 alt="إيصال التحويل للطلب"
                 className="w-full max-h-80 object-contain rounded-xl border border-[#E9DFF5] bg-[#FCFBFD]"

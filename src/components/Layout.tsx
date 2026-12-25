@@ -132,7 +132,7 @@ export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) =>
           {/* Right Side (RTL Start): Cart + Account + Desktop Primary Links */}
           <div className="flex items-center justify-start gap-2 sm:gap-3 min-w-0">
             <Link
-              to="/cart"
+              to="/order"
               aria-label="سلة الطلبات"
               className="relative w-10 h-10 rounded-full bg-white/95 border border-[#E4D5F5] shadow-[0_2px_10px_rgba(91,58,140,0.08)] flex items-center justify-center text-[#5B3A8C] hover:bg-white shrink-0"
             >
@@ -216,7 +216,7 @@ export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) =>
               </Link>
             ) : (
               <Link
-                to="/checkout"
+                to="/order"
                 className="hidden lg:inline-flex items-center justify-center px-4 py-2 rounded-full bg-[#6D4C9E] text-white text-xs font-semibold hover:bg-[#5B3A8C] shadow-sm whitespace-nowrap shrink-0"
               >
                 احجز مناسبتك

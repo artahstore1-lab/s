@@ -6,8 +6,6 @@ import { AppProvider } from './context/AppContext';
 import { AboutPage } from './pages/AboutPage';
 import { AccountPage, BookingDetailsPage, MyBookingsPage } from './pages/AccountPages';
 import { ForgotPasswordPage, LoginPage, RegisterPage } from './pages/AuthPages';
-import { CartPage } from './pages/CartPage';
-import { CheckoutPage } from './pages/CheckoutPage';
 import { EventsHospitalityPage } from './pages/EventsHospitalityPage';
 import { HomePage } from './pages/HomePage';
 import { ContactPage, FaqPage, PolicyPage } from './pages/InfoPages';
@@ -105,6 +103,22 @@ const RouteSeoAndScroll: React.FC = () => {
     } else {
       document.title = 'ارتاح | ERTAH — خدمات الخصوصية وتنظيم المناسبات';
     }
+    const description =
+      'خدمات منع التصوير وحماية الخصوصية وتنظيم المناسبات والضيافة في مكة المكرمة وجدة، بباقات تتكون من خدمات مخفضة.';
+    let meta = document.querySelector<HTMLMetaElement>('meta[name="description"]');
+    if (!meta) {
+      meta = document.createElement('meta');
+      meta.name = 'description';
+      document.head.appendChild(meta);
+    }
+    meta.content = description;
+    let canonical = document.querySelector<HTMLLinkElement>('link[rel="canonical"]');
+    if (!canonical) {
+      canonical = document.createElement('link');
+      canonical.rel = 'canonical';
+      document.head.appendChild(canonical);
+    }
+    canonical.href = `${window.location.origin}${pathname}`;
   }, [pathname]);
 
   return null;
@@ -152,8 +166,8 @@ export default function App() {
                     <Route path="/services/:id" element={<ServiceDetailsPage />} />
                     <Route path="/events-hospitality" element={<EventsHospitalityPage />} />
                     <Route path="/order" element={<OrderPage />} />
-                    <Route path="/cart" element={<CartPage />} />
-                    <Route path="/checkout" element={<CheckoutPage />} />
+                    <Route path="/cart" element={<Navigate to="/order" replace />} />
+                    <Route path="/checkout" element={<Navigate to="/order" replace />} />
                     <Route path="/checkout/payment" element={<PaymentSelectPage />} />
                     <Route path="/checkout/transfer/:bookingId" element={<TransferUploadPage />} />
                     <Route path="/checkout/success/:bookingId" element={<BookingSuccessPage />} />

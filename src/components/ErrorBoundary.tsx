@@ -1,5 +1,6 @@
 import React from 'react';
 import { Link } from 'react-router-dom';
+import { reportClientError } from '../lib/errorReporting';
 
 interface State {
   hasError: boolean;
@@ -17,7 +18,7 @@ export class ErrorBoundary extends React.Component<{ children: React.ReactNode }
   }
 
   componentDidCatch(error: Error): void {
-    console.error('UI ErrorBoundary:', error);
+    reportClientError('ui-boundary', error);
   }
 
   render() {
