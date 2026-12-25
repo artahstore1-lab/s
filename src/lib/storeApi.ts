@@ -128,7 +128,8 @@ export function formatTimestamp(value: unknown): number {
 export async function compressImageToDataUrl(
   file: File,
   maxDim = 1100,
-  quality = 0.8
+  quality = 0.8,
+  preserveTransparency = false
 ): Promise<string> {
   if (!['image/jpeg', 'image/png', 'image/webp'].includes(file.type)) {
     throw new Error('يُسمح بصور JPEG أو PNG أو WebP فقط.');
@@ -166,6 +167,11 @@ export async function compressImageToDataUrl(
           return;
         }
         ctx.drawImage(img, 0, 0, width, height);
+        if (preserveTransparency && file.type !== 'image/jpeg') {
+          // Logos: keep PNG/WebP so transparent backgrounds survive.
+          resolve(canvas.toDataURL(file.type === 'image/webp' ? 'image/webp' : 'image/png', quality));
+          return;
+        }
         const dataUrl = canvas.toDataURL('image/jpeg', quality);
         resolve(dataUrl.length > 650000 ? canvas.toDataURL('image/jpeg', 0.62) : dataUrl);
       };
@@ -308,6 +314,7 @@ export function mapSettingsRow(row: any): StoreSettings {
     id: row.id || 'main',
     storeNameAr: row.store_name_ar || 'ارتاح',
     storeNameEn: row.store_name_en || 'ERTAH',
+    logoUrl: typeof row.logo_url === 'string' ? row.logo_url : '',
     whatsapp: row.whatsapp || '0569035974',
     snapchat: row.snapchat || 'mmnw_an',
     tiktok: row.tiktok || 'zsmnw2',
@@ -639,7 +646,7 @@ export async function syncCartToDatabase(uid: string, items: CartItem[]): Promis
 // Storage Upload Helpers (Public Media & Private Receipts)
 // ---------------------------------------------------------------------------
 export async function uploadCatalogMedia(folder: string, file: File): Promise<string> {
-  const compressedDataUrl = await compressImageToDataUrl(file, 1200, 0.82);
+  const compressedDataUrl = await compressImageToDataUrl(file, 1200, 0.82, folder === 'logo');
   const token = await getAccessToken();
   if (!token) throw new Error('يجب تسجيل الدخول كمدير لرفع الصور.');
 
@@ -1398,6 +1405,7 @@ export async function adminSaveStoreSettings(
       id: 'main',
       store_name_ar: settings.storeNameAr,
       store_name_en: settings.storeNameEn,
+      logo_url: (settings.logoUrl || '').trim().slice(0, 500),
       whatsapp: settings.whatsapp,
       snapchat: settings.snapchat,
       tiktok: settings.tiktok,

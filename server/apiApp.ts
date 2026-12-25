@@ -794,7 +794,7 @@ export function createApiApp(options: ApiAppOptions = {}) {
 
       const body = await readJsonBody(c, MAX_UPLOAD_JSON_BODY_BYTES);
       const { folder, dataUrl } = body;
-      const allowedFolders = new Set(['catalog', 'packages', 'services', 'hero', 'banners']);
+      const allowedFolders = new Set(['catalog', 'packages', 'services', 'hero', 'banners', 'logo']);
       const safeFolder = allowedFolders.has(String(folder || 'catalog'))
         ? String(folder || 'catalog')
         : 'catalog';

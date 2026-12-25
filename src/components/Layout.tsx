@@ -15,9 +15,28 @@ import {
 } from 'lucide-react';
 import { useApp } from '../context/AppContext';
 import { buildSnapchatLink, buildTiktokLink, buildWhatsappLink } from '../lib/storeApi';
+import { safeImageUrl } from '../lib/safeUrl';
 import { CITY_LABELS, type CityCode } from '../types/ertah';
 
-export const ErtahLogo: React.FC<{ stacked?: boolean }> = ({ stacked = true }) => (
+export const ErtahLogo: React.FC<{ stacked?: boolean; logoUrl?: string }> = ({
+  stacked = true,
+  logoUrl,
+}) => {
+  const uploadedLogo = safeImageUrl(logoUrl);
+  if (uploadedLogo) {
+    return (
+      <img
+        src={uploadedLogo}
+        alt="شعار ارتاح ERTAH"
+        className={
+          stacked
+            ? 'h-12 sm:h-14 w-auto max-w-[180px] object-contain shrink-0 select-none'
+            : 'h-11 w-auto max-w-[170px] object-contain shrink-0 select-none'
+        }
+      />
+    );
+  }
+  return (
   <span className="inline-flex flex-col items-center justify-center leading-none whitespace-nowrap shrink-0 select-none">
     {stacked ? (
       <>
@@ -60,7 +79,8 @@ export const ErtahLogo: React.FC<{ stacked?: boolean }> = ({ stacked = true }) =
       </span>
     )}
   </span>
-);
+  );
+};
 
 export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const {
@@ -182,7 +202,7 @@ export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) =>
 
           {/* Center: Brand Logo (ارتاح + ERTAH underneath) */}
           <Link to="/" className="justify-self-center px-1">
-            <ErtahLogo stacked />
+            <ErtahLogo stacked logoUrl={settings.logoUrl} />
           </Link>
 
           {/* Left Side (RTL End): City Selector + Desktop Contact / Book CTA */}
@@ -303,7 +323,7 @@ export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) =>
       <footer className="bg-white/90 border-t border-[#E6D9F5] mt-12 pb-24 lg:pb-0 no-print">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 py-10 grid grid-cols-1 md:grid-cols-4 gap-8">
           <div className="space-y-3">
-            <ErtahLogo stacked={false} />
+            <ErtahLogo stacked={false} logoUrl={settings.logoUrl} />
             <p className="text-sm text-[#5A4E6E] leading-relaxed">
               خدمات حماية الخصوصية ومنع التصوير وتنظيم المناسبات والأعراس والضيافة.
             </p>

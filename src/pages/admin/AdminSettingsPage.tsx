@@ -4,6 +4,7 @@ import { ArrowDown, ArrowUp, Plus, Trash2, Upload } from 'lucide-react';
 import { useApp } from '../../context/AppContext';
 import { DEFAULT_HERO_BANNERS, DEFAULT_PROMO_BANNER } from '../../data/seedCatalog';
 import { initSupabaseClient } from '../../lib/supabase';
+import { safeImageUrl } from '../../lib/safeUrl';
 import {
   adminAddRole,
   adminDeleteFaq,
@@ -33,6 +34,7 @@ export const AdminSettingsPage: React.FC = () => {
   const [tab, setTab] = useState<'store' | 'banners' | 'content' | 'audit'>(initialTab);
   const [form, setForm] = useState<StoreSettings>(settings);
   const [saving, setSaving] = useState(false);
+  const [uploadingLogo, setUploadingLogo] = useState(false);
 
   useEffect(() => {
     if (paramTab === 'store' || paramTab === 'banners' || paramTab === 'content' || paramTab === 'audit') {
@@ -120,6 +122,23 @@ export const AdminSettingsPage: React.FC = () => {
       showToast('تم رفع الصورة الترحيبية إلى Supabase Storage');
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'تعذر رفع الصورة');
+    }
+  };
+
+
+  const handleLogoUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setUploadingLogo(true);
+    try {
+      const url = await uploadCatalogMedia('logo', file);
+      setForm((prev) => ({ ...prev, logoUrl: url }));
+      showToast('تم رفع الشعار. اضغط «حفظ جميع الإعدادات» لتفعيله في المتجر.');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'تعذر رفع الشعار');
+    } finally {
+      setUploadingLogo(false);
     }
   };
 
@@ -626,6 +645,42 @@ export const AdminSettingsPage: React.FC = () => {
 
       {tab === 'store' && (
         <form onSubmit={handleSaveSettings} className="bg-white rounded-2xl border border-[#E9DFF5] p-6 space-y-6">
+                    <div className="border border-[#E9DFF5] bg-[#FCFBFD] rounded-2xl p-4 space-y-3">
+            <div>
+              <h2 className="text-base font-bold text-[#1E162B]">شعار المتجر</h2>
+              <p className="text-xs text-[#6E6282] mt-0.5">
+                يظهر الشعار المرفوع في أعلى المتجر وأسفله بدل الشعار النصي. يُفضّل PNG أو WebP بخلفية شفافة، وبحد أقصى 5 ميغابايت.
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-4">
+              <div className="w-36 h-20 rounded-xl border border-[#E9DFF5] bg-white flex items-center justify-center overflow-hidden">
+                {safeImageUrl(form.logoUrl) ? (
+                  <img src={safeImageUrl(form.logoUrl)} alt="معاينة شعار المتجر" className="max-h-full max-w-full object-contain" />
+                ) : (
+                  <span className="text-center leading-none">
+                    <span className="block text-xl font-extrabold text-[#4C2C7A]">ارتاح</span>
+                    <span className="block text-[9px] font-semibold text-[#6D4C9E] tracking-[0.26em] mt-1">ERTAH</span>
+                  </span>
+                )}
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <label className={`px-4 py-2 rounded-xl bg-[#6D4C9E] text-white text-xs font-semibold inline-flex items-center gap-1.5 ${uploadingLogo ? 'opacity-60 pointer-events-none' : 'cursor-pointer'}`}>
+                  <Upload className="w-4 h-4" />
+                  <span>{uploadingLogo ? 'جارٍ رفع الشعار...' : safeImageUrl(form.logoUrl) ? 'استبدال الشعار' : 'رفع الشعار'}</span>
+                  <input type="file" accept="image/png,image/webp,image/jpeg" onChange={(e) => void handleLogoUpload(e)} className="hidden" disabled={uploadingLogo} />
+                </label>
+                {safeImageUrl(form.logoUrl) && (
+                  <button type="button" onClick={() => setForm((prev) => ({ ...prev, logoUrl: '' }))}
+                    className="px-4 py-2 rounded-xl border border-red-200 text-red-600 text-xs font-semibold inline-flex items-center gap-1.5">
+                    <Trash2 className="w-4 h-4" />
+                    <span>حذف الشعار</span>
+                  </button>
+                )}
+              </div>
+            </div>
+            <p className="text-xs text-[#6E6282]">بعد الرفع أو الحذف اضغط «حفظ جميع الإعدادات» في أسفل الصفحة لتطبيق التغيير على المتجر.</p>
+          </div>
+
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <div>
               <label className="block text-xs font-semibold mb-1">اسم المتجر بالعربية</label>

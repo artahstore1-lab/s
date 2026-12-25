@@ -344,6 +344,7 @@ export interface StoreSettings {
   id?: string;
   storeNameAr: string;
   storeNameEn: string;
+  logoUrl?: string;
   whatsapp: string;
   snapchat: string;
   tiktok: string;

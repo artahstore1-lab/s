@@ -64,6 +64,7 @@ export const DEFAULT_STORE_SETTINGS: StoreSettings = {
   id: 'main',
   storeNameAr: 'ارتاح',
   storeNameEn: 'ERTAH',
+  logoUrl: '',
   whatsapp: '0569035974',
   snapchat: 'mmnw_an',
   tiktok: 'zsmnw2',
