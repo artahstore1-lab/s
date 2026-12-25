@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect, useRef } from 'react';
 import { Link, NavLink, useLocation } from 'react-router-dom';
 import {
   Bell,
@@ -14,6 +14,7 @@ import {
   User as UserIcon,
 } from 'lucide-react';
 import { useApp } from '../context/AppContext';
+import { AssistantWidget } from './AssistantWidget';
 import { buildSnapchatLink, buildTiktokLink, buildWhatsappLink } from '../lib/storeApi';
 import { safeImageUrl } from '../lib/safeUrl';
 import { CITY_LABELS, type CityCode } from '../types/ertah';
@@ -97,6 +98,39 @@ export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) =>
     showToast,
   } = useApp();
   const { pathname } = useLocation();
+
+  // Analytics pageview: path only, never for admin/account areas.
+  const lastPageviewRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (
+      pathname.startsWith('/admin') ||
+      pathname.startsWith('/account') ||
+      lastPageviewRef.current === pathname
+    ) {
+      return;
+    }
+    lastPageviewRef.current = pathname;
+    const payload = JSON.stringify({ path: pathname });
+    try {
+      const sent =
+        typeof navigator !== 'undefined' &&
+        typeof navigator.sendBeacon === 'function' &&
+        navigator.sendBeacon(
+          '/api/analytics/pageview',
+          new Blob([payload], { type: 'application/json' })
+        );
+      if (!sent) {
+        void fetch('/api/analytics/pageview', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: payload,
+          keepalive: true,
+        }).catch(() => undefined);
+      }
+    } catch {
+      // Analytics must never break the storefront.
+    }
+  }, [pathname]);
 
   const whatsappHref = buildWhatsappLink(
     settings.whatsapp || '0569035974',
@@ -269,6 +303,9 @@ export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) =>
       >
         <MessageCircle className="w-6 h-6 stroke-[2]" />
       </a>
+
+      {/* Local smart assistant (answers from live store data, no external keys) */}
+      <AssistantWidget />
 
       {/* Mobile Fixed Frosted Bottom Navigation Bar (5 Tabs) */}
       <nav

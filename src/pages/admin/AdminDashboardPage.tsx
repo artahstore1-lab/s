@@ -1,9 +1,9 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { Bar, BarChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
-import { AlertTriangle, Bell } from 'lucide-react';
+import { AlertTriangle, BarChart3, Bell } from 'lucide-react';
 import { useApp } from '../../context/AppContext';
-import { initSupabaseClient } from '../../lib/supabase';
+import { getAccessToken, initSupabaseClient } from '../../lib/supabase';
 import {
   adminFetchPackageOrders,
   fetchAllBankTransfers,
@@ -14,6 +14,208 @@ import {
 } from '../../lib/storeApi';
 import type { BankTransferRecord, Booking, PackageOrderRecord } from '../../types/ertah';
 import { buildFinancialReport, filterAdminOrders, ordersToCsv, summarizeDailyOperations } from '../../lib/adminOps';
+
+/* ------------------------------------------------------------------ */
+/* Visit analytics card: GET /api/admin/analytics with the session     */
+/* token (same pattern as the other /api/admin/* calls in storeApi).   */
+/* The response shape is normalized defensively and any failure — no   */
+/* session, endpoint not deployed yet, empty data — renders a quiet    */
+/* "no data yet" state instead of breaking the dashboard.              */
+/* ------------------------------------------------------------------ */
+
+interface VisitAnalytics {
+  todayViews: number;
+  last7DaysViews: number;
+  topPages: { path: string; views: number }[];
+}
+
+function asRecord(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
+}
+
+function asCount(value: unknown): number | null {
+  if (typeof value === 'number' && Number.isFinite(value)) return Math.max(0, Math.round(value));
+  if (typeof value === 'string' && value.trim() !== '' && Number.isFinite(Number(value))) {
+    return Math.max(0, Math.round(Number(value)));
+  }
+  const record = asRecord(value);
+  if (record) return asCount(record.views ?? record.count ?? record.visits ?? record.total);
+  return null;
+}
+
+function firstCount(...values: unknown[]): number | null {
+  for (const value of values) {
+    const count = asCount(value);
+    if (count !== null) return count;
+  }
+  return null;
+}
+
+function normalizeVisitAnalytics(payload: unknown, today: string): VisitAnalytics | null {
+  const root = asRecord(payload);
+  if (!root) return null;
+  const data = asRecord(root.analytics) ?? asRecord(root.data) ?? root;
+  const summary = asRecord(data.summary) ?? {};
+
+  // Optional daily series: [{ date, views }, ...] — derive today / last 7 days.
+  const dailyRaw = data.daily ?? data.byDay ?? data.series ?? data.days;
+  const daily = Array.isArray(dailyRaw)
+    ? dailyRaw
+        .map((entry) => {
+          const record = asRecord(entry);
+          if (!record) return null;
+          const date = String(record.date ?? record.day ?? '').slice(0, 10);
+          const views = asCount(record.views ?? record.count ?? record.visits);
+          return date && views !== null ? { date, views } : null;
+        })
+        .filter((entry): entry is { date: string; views: number } => entry !== null)
+    : [];
+  const weekStart = new Date(`${today}T00:00:00Z`);
+  weekStart.setUTCDate(weekStart.getUTCDate() - 6);
+  const weekStartKey = weekStart.toISOString().slice(0, 10);
+
+  const todayViews = firstCount(
+    data.todayViews,
+    data.viewsToday,
+    data.today,
+    summary.todayViews,
+    summary.viewsToday,
+    daily.find((d) => d.date === today)?.views
+  );
+  const last7DaysViews = firstCount(
+    data.last7DaysViews,
+    data.viewsLast7Days,
+    data.last7Days,
+    data.weekViews,
+    data.viewsLastWeek,
+    summary.last7DaysViews,
+    summary.viewsLast7Days,
+    daily.length > 0
+      ? daily.filter((d) => d.date >= weekStartKey && d.date <= today).reduce((sum, d) => sum + d.views, 0)
+      : null
+  );
+
+  const topRaw = data.topPages ?? data.top_pages ?? data.pages ?? summary.topPages;
+  let topPages: { path: string; views: number }[] = [];
+  if (Array.isArray(topRaw)) {
+    topPages = topRaw
+      .map((entry) => {
+        const record = asRecord(entry);
+        if (!record) return null;
+        const path = String(record.path ?? record.page ?? record.url ?? record.name ?? '').trim();
+        const views = asCount(record.views ?? record.count ?? record.visits ?? record.total);
+        return path && views !== null ? { path, views } : null;
+      })
+      .filter((entry): entry is { path: string; views: number } => entry !== null);
+  } else {
+    const map = asRecord(topRaw);
+    if (map) {
+      topPages = Object.entries(map)
+        .map(([path, views]) => ({ path, views: asCount(views) }))
+        .filter((entry): entry is { path: string; views: number } => entry.views !== null);
+    }
+  }
+  topPages.sort((a, b) => b.views - a.views);
+
+  if (todayViews === null && last7DaysViews === null && topPages.length === 0) return null;
+  return {
+    todayViews: todayViews ?? 0,
+    last7DaysViews: last7DaysViews ?? 0,
+    topPages: topPages.slice(0, 5),
+  };
+}
+
+const VisitAnalyticsCard: React.FC = () => {
+  const [state, setState] = useState<'loading' | 'ready' | 'unavailable'>('loading');
+  const [analytics, setAnalytics] = useState<VisitAnalytics | null>(null);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    void (async () => {
+      try {
+        const token = await getAccessToken();
+        if (!token) {
+          if (!controller.signal.aborted) setState('unavailable');
+          return;
+        }
+        const resp = await fetch('/api/admin/analytics', {
+          headers: { Authorization: `Bearer ${token}` },
+          signal: controller.signal,
+        });
+        if (!resp.ok) {
+          if (!controller.signal.aborted) setState('unavailable');
+          return;
+        }
+        const normalized = normalizeVisitAnalytics(
+          await resp.json().catch(() => null),
+          getTodayIsoDate()
+        );
+        if (controller.signal.aborted) return;
+        if (!normalized) {
+          setState('unavailable');
+          return;
+        }
+        setAnalytics(normalized);
+        setState('ready');
+      } catch {
+        if (!controller.signal.aborted) setState('unavailable');
+      }
+    })();
+    return () => controller.abort();
+  }, []);
+
+  return (
+    <section className="admin-card p-6 space-y-4">
+      <h2 className="text-base font-bold text-[#1E162B] flex items-center gap-2">
+        <BarChart3 className="w-4 h-4 text-[#A67F31]" />
+        <span>تحليلات زيارات المتجر</span>
+      </h2>
+      {state === 'loading' ? (
+        <p className="text-sm text-[#6E6282]">جارٍ تحميل بيانات الزيارات...</p>
+      ) : state === 'unavailable' || !analytics ? (
+        <p className="text-sm text-[#6E6282]">
+          لا توجد بيانات زيارات متاحة بعد. ستظهر هنا مشاهدات اليوم وآخر 7 أيام وأعلى الصفحات زيارةً فور توفرها.
+        </p>
+      ) : (
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+          <div className="rounded-2xl bg-gradient-to-b from-[#FAF7FE] to-white border border-[#F0E7FA] p-4">
+            <span className="text-xs font-semibold text-[#6E6282] block">مشاهدات اليوم</span>
+            <strong className="text-[1.45rem] leading-tight font-extrabold text-[#1E162B] tabular-nums">
+              {analytics.todayViews.toLocaleString('ar-SA')}
+            </strong>
+          </div>
+          <div className="rounded-2xl bg-gradient-to-b from-[#FAF7FE] to-white border border-[#F0E7FA] p-4">
+            <span className="text-xs font-semibold text-[#6E6282] block">مشاهدات آخر 7 أيام</span>
+            <strong className="text-[1.45rem] leading-tight font-extrabold text-[#1E162B] tabular-nums">
+              {analytics.last7DaysViews.toLocaleString('ar-SA')}
+            </strong>
+          </div>
+          <div className="rounded-2xl bg-gradient-to-b from-[#FAF7FE] to-white border border-[#F0E7FA] p-4">
+            <span className="text-xs font-semibold text-[#6E6282] block mb-2">أعلى الصفحات زيارةً</span>
+            {analytics.topPages.length === 0 ? (
+              <p className="text-xs text-[#6E6282]">لا صفحات مسجلة بعد.</p>
+            ) : (
+              <ul className="space-y-1 text-xs">
+                {analytics.topPages.map((page) => (
+                  <li key={page.path} className="flex items-center justify-between gap-2">
+                    <span className="truncate text-[#3A2E4D]" dir="ltr">
+                      {page.path}
+                    </span>
+                    <strong className="tabular-nums text-[#5B3A8C]">
+                      {page.views.toLocaleString('ar-SA')}
+                    </strong>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+        </div>
+      )}
+    </section>
+  );
+};
 
 export const AdminDashboardPage: React.FC = () => {
   const { packages, services, notifications } = useApp();
@@ -258,6 +460,8 @@ export const AdminDashboardPage: React.FC = () => {
           </div>
         ))}
       </div>
+
+      <VisitAnalyticsCard />
 
       <section className="admin-card p-6 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">

@@ -16,7 +16,7 @@ const apiApp = createApiApp();
 export default {
   async fetch(request: Request, env: WorkerEnv, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
-    if (url.pathname === '/api' || url.pathname.startsWith('/api/')) {
+    if (url.pathname === '/api' || url.pathname.startsWith('/api/') || url.pathname === '/sitemap.xml' || url.pathname === '/feed.xml') {
       return apiApp.fetch(request, env, ctx);
     }
     const response = await env.ASSETS.fetch(request);

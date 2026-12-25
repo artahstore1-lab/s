@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
-import { ArrowDown, ArrowUp, Plus, Trash2, Upload } from 'lucide-react';
+import { ArrowDown, ArrowUp, Check, Clock, Plus, Trash2, Upload, X } from 'lucide-react';
 import { useApp } from '../../context/AppContext';
 import { DEFAULT_HERO_BANNERS, DEFAULT_PROMO_BANNER } from '../../data/seedCatalog';
 import { initSupabaseClient } from '../../lib/supabase';
@@ -16,13 +16,15 @@ import {
   generateId,
   uploadCatalogMedia,
 } from '../../lib/storeApi';
-import type {
-  AuditLog,
-  CityCode,
-  DepositType,
-  HeroBannerItem,
-  PromoBannerConfig,
-  StoreSettings,
+import {
+  CITY_LABELS,
+  type AuditLog,
+  type CityCode,
+  type DepositType,
+  type HeroBannerItem,
+  type PromoBannerConfig,
+  type ReviewItem,
+  type StoreSettings,
 } from '../../types/ertah';
 
 export const AdminSettingsPage: React.FC = () => {
@@ -278,6 +280,52 @@ export const AdminSettingsPage: React.FC = () => {
     showToast('تمت إضافة رأي العميل');
   };
 
+  const [reviewBusyId, setReviewBusyId] = useState<string | null>(null);
+  const pendingReviews = reviews.filter((r) => !r.isApproved);
+  const approvedReviews = reviews.filter((r) => r.isApproved);
+
+  const handleApproveReview = async (review: ReviewItem) => {
+    if (!user || reviewBusyId) return;
+    setReviewBusyId(review.id);
+    try {
+      await adminSaveReview(
+        {
+          id: review.id,
+          customerName: review.customerName,
+          city: review.city,
+          eventType: review.eventType,
+          rating: review.rating,
+          comment: review.comment,
+          isApproved: true,
+        },
+        false,
+        user.uid,
+        user.email || 'admin'
+      );
+      await refreshCatalog();
+      showToast('تم اعتماد التقييم ونشره في المتجر.');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'تعذر اعتماد التقييم');
+    } finally {
+      setReviewBusyId(null);
+    }
+  };
+
+  const handleRejectReview = async (review: ReviewItem) => {
+    if (!user || reviewBusyId) return;
+    if (!window.confirm(`رفض تقييم «${review.customerName}» وحذفه نهائياً؟`)) return;
+    setReviewBusyId(review.id);
+    try {
+      await adminDeleteReview(review.id, user.uid, user.email || 'admin');
+      await refreshCatalog();
+      showToast('تم رفض التقييم وحذفه.');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'تعذر حذف التقييم');
+    } finally {
+      setReviewBusyId(null);
+    }
+  };
+
   const handleAssignAdmin = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!user || (!staffUid.trim() && !staffEmail.trim())) return;
@@ -315,7 +363,13 @@ export const AdminSettingsPage: React.FC = () => {
           {[
             { id: 'store', label: 'إعدادات المتجر والدفع' },
             { id: 'banners', label: 'إدارة البنرات والواجهة' },
-            { id: 'content', label: 'إدارة المحتوى والآراء' },
+            {
+              id: 'content',
+              label:
+                pendingReviews.length > 0
+                  ? `إدارة المحتوى والآراء (${pendingReviews.length} بانتظار الاعتماد)`
+                  : 'إدارة المحتوى والآراء',
+            },
             { id: 'audit', label: 'الصلاحيات وسجل العمليات' },
           ].map((t) => (
             <button
@@ -1095,27 +1149,93 @@ export const AdminSettingsPage: React.FC = () => {
                 <span>نشر التقييم</span>
               </button>
             </form>
+            {pendingReviews.length > 0 && (
+              <div className="rounded-2xl border border-amber-300 bg-amber-50 p-4 space-y-3">
+                <h3 className="text-sm font-bold text-amber-800 inline-flex items-center gap-1.5">
+                  <Clock className="w-4 h-4" />
+                  <span>تقييمات بانتظار الاعتماد ({pendingReviews.length})</span>
+                </h3>
+                <p className="text-xs text-amber-700">
+                  هذه التقييمات لا تظهر في المتجر حتى تعتمديها؛ الرفض يحذفها نهائياً.
+                </p>
+                <div className="space-y-2">
+                  {pendingReviews.map((r) => (
+                    <div
+                      key={r.id}
+                      className="p-3 rounded-xl border border-amber-200 bg-white flex flex-wrap items-start justify-between gap-3 text-sm"
+                    >
+                      <div className="min-w-0">
+                        <p className="font-bold text-[#1E162B] flex flex-wrap items-center gap-2">
+                          <span>
+                            {r.customerName} ({r.eventType} · {CITY_LABELS[r.city] ?? r.city})
+                          </span>
+                          <span className="px-2 py-0.5 rounded-full bg-amber-100 text-amber-800 text-[10px] font-bold">
+                            بانتظار الاعتماد
+                          </span>
+                          <span className="text-xs text-[#A67F31] tabular-nums">
+                            {'★'.repeat(Math.max(0, Math.min(5, Math.round(r.rating || 0))))}
+                          </span>
+                        </p>
+                        <p className="text-xs text-[#5A4E6E] mt-1">{r.comment}</p>
+                      </div>
+                      <div className="flex gap-2 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => void handleApproveReview(r)}
+                          disabled={reviewBusyId !== null}
+                          className="px-3.5 py-2 rounded-xl bg-emerald-600 text-white text-xs font-bold inline-flex items-center gap-1.5 disabled:opacity-50"
+                        >
+                          <Check className="w-4 h-4" />
+                          <span>{reviewBusyId === r.id ? 'جارٍ الاعتماد...' : 'اعتماد ونشر'}</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleRejectReview(r)}
+                          disabled={reviewBusyId !== null}
+                          className="px-3.5 py-2 rounded-xl bg-white border border-red-200 text-red-600 text-xs font-bold inline-flex items-center gap-1.5 disabled:opacity-50"
+                        >
+                          <X className="w-4 h-4" />
+                          <span>رفض (حذف)</span>
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
             <div className="space-y-2 pt-2">
-              {reviews.map((r) => (
+              <h3 className="text-sm font-bold text-[#1E162B]">
+                التقييمات المعتمدة والمنشورة ({approvedReviews.length})
+              </h3>
+              {approvedReviews.length === 0 && (
+                <p className="text-xs text-[#6E6282]">لا توجد تقييمات معتمدة بعد.</p>
+              )}
+              {approvedReviews.map((r) => (
                 <div
                   key={r.id}
                   className="p-3 rounded-xl border border-[#E9DFF5] flex items-start justify-between gap-3 text-sm"
                 >
                   <div>
-                    <p className="font-bold text-[#1E162B]">
-                      {r.customerName} ({r.eventType})
+                    <p className="font-bold text-[#1E162B] flex flex-wrap items-center gap-2">
+                      <span>
+                        {r.customerName} ({r.eventType} · {CITY_LABELS[r.city] ?? r.city})
+                      </span>
+                      <span className="px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 text-[10px] font-bold">
+                        معتمدة
+                      </span>
+                      <span className="text-xs text-[#A67F31] tabular-nums">
+                        {'★'.repeat(Math.max(0, Math.min(5, Math.round(r.rating || 0))))}
+                      </span>
                     </p>
                     <p className="text-xs text-[#5A4E6E] mt-1">{r.comment}</p>
                   </div>
                   <button
                     type="button"
-                    onClick={async () => {
-                      if (user) {
-                        await adminDeleteReview(r.id, user.uid, user.email || 'admin');
-                        await refreshCatalog();
-                      }
-                    }}
-                    className="p-1.5 text-red-600 hover:bg-red-50 rounded-lg"
+                    onClick={() => void handleRejectReview(r)}
+                    disabled={reviewBusyId !== null}
+                    className="p-1.5 text-red-600 hover:bg-red-50 rounded-lg disabled:opacity-50"
+                    aria-label={`حذف تقييم ${r.customerName}`}
                   >
                     <Trash2 className="w-4 h-4" />
                   </button>

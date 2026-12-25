@@ -339,6 +339,421 @@ function mapPaymentRow(row: any): PaymentRecord {
 }
 /* eslint-enable @typescript-eslint/no-explicit-any */
 
+// ---------------------------------------------------------------------------
+// SEO feeds (sitemap / product feed), privacy-preserving analytics, reviews
+// ---------------------------------------------------------------------------
+
+export const SITE_ORIGIN = 'https://artah.store';
+
+export const STATIC_SITEMAP_PATHS = [
+  '/',
+  '/packages',
+  '/services',
+  '/events-hospitality',
+  '/about',
+  '/faq',
+  '/contact',
+  '/order',
+  '/privacy-policy',
+  '/terms',
+  '/cancellation-policy',
+] as const;
+
+export interface CatalogFeedItem {
+  id: string;
+  title: string;
+  description: string;
+  link: string;
+  path: string;
+  priceSar: number | null;
+  imageUrl: string | null;
+  updatedAt: string | null;
+}
+
+export function escapeXml(value: string): string {
+  return value
+    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\uFFFE\uFFFF]/g, '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&apos;');
+}
+
+function sitemapLastmod(updatedAt: string | null | undefined): string | null {
+  if (!updatedAt) return null;
+  const parsed = new Date(updatedAt);
+  return Number.isNaN(parsed.getTime()) ? null : parsed.toISOString().slice(0, 10);
+}
+
+export function buildSitemapXml(
+  entries: Array<{ path: string; updatedAt?: string | null }>
+): string {
+  const seen = new Set<string>();
+  const urls: string[] = [];
+  for (const entry of entries) {
+    if (!entry.path.startsWith('/') || entry.path.startsWith('//')) continue;
+    if (seen.has(entry.path)) continue;
+    seen.add(entry.path);
+    const lastmod = sitemapLastmod(entry.updatedAt);
+    urls.push(
+      `  <url><loc>${escapeXml(`${SITE_ORIGIN}${entry.path}`)}</loc>${
+        lastmod ? `<lastmod>${lastmod}</lastmod>` : ''
+      }</url>`
+    );
+  }
+  return [
+    '<?xml version="1.0" encoding="UTF-8"?>',
+    '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">',
+    ...urls,
+    '</urlset>',
+    '',
+  ].join('\n');
+}
+
+export function buildFeedXml(items: CatalogFeedItem[]): string {
+  const rendered = items.map((item) => {
+    const lines = [
+      '    <item>',
+      `      <g:id>${escapeXml(item.id)}</g:id>`,
+      `      <title>${escapeXml(item.title)}</title>`,
+      `      <description>${escapeXml(item.description)}</description>`,
+      `      <link>${escapeXml(item.link)}</link>`,
+      `      <guid isPermaLink="false">${escapeXml(item.id)}</guid>`,
+    ];
+    if (item.priceSar !== null && item.priceSar > 0) {
+      lines.push(`      <g:price>${item.priceSar.toFixed(2)} SAR</g:price>`);
+    }
+    if (item.imageUrl) {
+      lines.push(`      <g:image_link>${escapeXml(item.imageUrl)}</g:image_link>`);
+    }
+    lines.push('      <g:availability>in_stock</g:availability>');
+    lines.push('    </item>');
+    return lines.join('\n');
+  });
+  return [
+    '<?xml version="1.0" encoding="UTF-8"?>',
+    '<rss version="2.0" xmlns:g="http://base.google.com/ns/1.0">',
+    '  <channel>',
+    '    <title>ارتاح ERTAH</title>',
+    `    <link>${SITE_ORIGIN}/</link>`,
+    '    <description>خدمات وباقات الخصوصية ومنع التصوير وتنظيم المناسبات في مكة وجدة</description>',
+    '    <language>ar-SA</language>',
+    ...rendered,
+    '  </channel>',
+    '</rss>',
+    '',
+  ].join('\n');
+}
+
+function sanitizeCatalogImageUrl(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const raw = value.trim();
+  if (!raw || raw.length > 1000 || /[\s\u0000-\u001F]/.test(raw)) return null;
+  if (raw.startsWith('/') && !raw.startsWith('//')) return `${SITE_ORIGIN}${raw}`;
+  try {
+    const url = new URL(raw);
+    return url.protocol === 'https:' || url.protocol === 'http:' ? url.toString() : null;
+  } catch {
+    return null;
+  }
+}
+
+function catalogPrice(value: unknown): number | null {
+  const parsed = Number(value);
+  return Number.isFinite(parsed) && parsed > 0
+    ? Math.round(parsed * 100) / 100
+    : null;
+}
+
+function getSupabasePublicClient(env: RuntimeEnv): SupabaseClient | null {
+  const { supabaseUrl, supabaseAnonKey } = getSupabaseCredentials(env);
+  if (!supabaseUrl || !supabaseAnonKey) return null;
+  return createClient(supabaseUrl, supabaseAnonKey, {
+    auth: { persistSession: false, autoRefreshToken: false },
+  });
+}
+
+/**
+ * Active + visible catalog for sitemap/feed. Package prices follow the same
+ * bundle-pricing rule as orders (sum of discounted service lines); the raw
+ * packages.price column is only used for packages without linked services.
+ * Any database failure yields `fromDb: false` so callers can serve the
+ * static fallback instead of an error page to crawlers.
+ */
+async function fetchCatalogFeedItems(
+  env: RuntimeEnv
+): Promise<{ items: CatalogFeedItem[]; fromDb: boolean }> {
+  const client = getSupabaseAdmin(env) || getSupabasePublicClient(env);
+  if (!client) return { items: [], fromDb: false };
+  try {
+    const [packagesRes, servicesRes, linksRes] = await Promise.all([
+      client
+        .from('packages')
+        .select('*')
+        .eq('is_active', true)
+        .eq('is_visible', true)
+        .order('sort_order', { ascending: true })
+        .limit(1000),
+      client
+        .from('services')
+        .select('*')
+        .eq('is_active', true)
+        .order('sort_order', { ascending: true })
+        .limit(1000),
+      client
+        .from('package_services')
+        .select('*')
+        .order('sort_order', { ascending: true })
+        .limit(5000),
+    ]);
+    if (packagesRes.error || servicesRes.error) {
+      return { items: [], fromDb: false };
+    }
+    /* eslint-disable @typescript-eslint/no-explicit-any */
+    const services: any[] = servicesRes.data || [];
+    const packages: any[] = packagesRes.data || [];
+    // A failed links read must not resurrect stale raw package prices.
+    const links: any[] | null = linksRes.error ? null : linksRes.data || [];
+    const serviceById = new Map(services.map((svc) => [String(svc.id), svc]));
+
+    const packageItems: CatalogFeedItem[] = packages
+      .filter((pkg) => String(pkg.id || '').trim() && String(pkg.name || '').trim())
+      .map((pkg) => {
+        const id = String(pkg.id).trim().slice(0, 100);
+        const pkgLinks =
+          links === null ? null : links.filter((ps) => ps.package_id === pkg.id);
+        let priceSar: number | null = null;
+        if (pkgLinks === null) {
+          priceSar = null;
+        } else if (pkgLinks.length === 0) {
+          priceSar = catalogPrice(pkg.price);
+        } else {
+          const bundle = calculateBundlePricing(
+            pkgLinks.map((ps) => {
+              const svc = serviceById.get(String(ps.service_id));
+              return {
+                serviceId: String(ps.service_id),
+                name: svc?.name || String(ps.service_id),
+                quantity: Number(ps.quantity || 1),
+                standaloneUnitPrice: svc ? catalogPrice(svc.price) : null,
+                bundleUnitPriceOverride:
+                  ps.bundle_unit_price === null || ps.bundle_unit_price === undefined
+                    ? null
+                    : Number(ps.bundle_unit_price),
+                note: ps.note || '',
+              };
+            }),
+            pkg.bundle_discount_percent || 0
+          );
+          priceSar =
+            bundle.isPriced && bundle.bundleTotal !== null
+              ? catalogPrice(bundle.bundleTotal)
+              : null;
+        }
+        const title = String(pkg.name).trim().slice(0, 200);
+        const path = `/packages/${encodeURIComponent(id)}`;
+        return {
+          id: `package-${id}`,
+          title,
+          description:
+            String(pkg.description || '').trim().slice(0, 1000) || title,
+          link: `${SITE_ORIGIN}${path}`,
+          path,
+          priceSar,
+          imageUrl: sanitizeCatalogImageUrl(pkg.image_url),
+          updatedAt: typeof pkg.updated_at === 'string' ? pkg.updated_at : null,
+        };
+      });
+
+    const serviceItems: CatalogFeedItem[] = services
+      .filter((svc) => String(svc.id || '').trim() && String(svc.name || '').trim())
+      .map((svc) => {
+        const id = String(svc.id).trim().slice(0, 100);
+        const title = String(svc.name).trim().slice(0, 200);
+        const path = `/services/${encodeURIComponent(id)}`;
+        return {
+          id: `service-${id}`,
+          title,
+          description:
+            String(svc.description || '').trim().slice(0, 1000) || title,
+          link: `${SITE_ORIGIN}${path}`,
+          path,
+          priceSar: catalogPrice(svc.price),
+          imageUrl: sanitizeCatalogImageUrl(svc.image_url),
+          updatedAt: typeof svc.updated_at === 'string' ? svc.updated_at : null,
+        };
+      });
+    /* eslint-enable @typescript-eslint/no-explicit-any */
+    return { items: [...packageItems, ...serviceItems], fromDb: true };
+  } catch {
+    return { items: [], fromDb: false };
+  }
+}
+
+/**
+ * Strict internal-path validation for page views: path only, never a query
+ * string, fragment, absolute/protocol-relative URL, or traversal segment.
+ */
+export function normalizePageViewPath(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const raw = value.trim();
+  if (!raw || raw.length > 512) return null;
+  if (!raw.startsWith('/') || raw.startsWith('//')) return null;
+  if (/[?#\\\s\u0000-\u001F\u007F]/.test(raw)) return null;
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(raw);
+  } catch {
+    return null;
+  }
+  if (
+    decoded.startsWith('//') ||
+    /[?#\\\u0000-\u001F\u007F]/.test(decoded) ||
+    decoded.split('/').some((segment) => segment === '..' || segment === '.')
+  ) {
+    return null;
+  }
+  return raw.length > 1 ? raw.replace(/\/+$/, '') || '/' : raw;
+}
+
+const UNTRACKED_PATH_PREFIXES = [
+  '/admin',
+  '/account',
+  '/checkout',
+  '/api',
+  '/login',
+  '/register',
+] as const;
+
+export function isTrackablePageViewPath(path: string): boolean {
+  return !UNTRACKED_PATH_PREFIXES.some(
+    (prefix) => path === prefix || path.startsWith(`${prefix}/`)
+  );
+}
+
+/** Host only — never the full referrer URL, path, or query. */
+export function extractReferrerHost(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const raw = value.trim();
+  if (!raw || raw.length > 2048) return null;
+  let host = '';
+  try {
+    host = new URL(raw).hostname;
+  } catch {
+    host = raw.split(/[/?#]/)[0].split(':')[0];
+  }
+  host = host.trim().toLowerCase().replace(/\.$/, '');
+  if (!host || host.length > 253) return null;
+  if (host === 'artah.store' || host === 'www.artah.store') return null;
+  if (/^\d+(\.\d+){3}$/.test(host)) return null;
+  if (!/^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$/.test(host)) {
+    return null;
+  }
+  return host;
+}
+
+export interface ValidReviewInput {
+  customerName: string;
+  city: 'makkah' | 'jeddah';
+  eventType: string;
+  rating: number;
+  comment: string;
+}
+
+export function validateReviewInput(
+  body: Record<string, unknown>
+): { ok: true; value: ValidReviewInput } | { ok: false; error: string } {
+  const fail = (error: string) => ({ ok: false as const, error });
+  if (String(body.companyWebsite || '').trim() !== '') {
+    return fail('تم رفض الطلب للاشتباه في إرسال آلي.');
+  }
+  const rawName = body.customerName ?? body.customer_name ?? body.name;
+  const rawEventType = body.eventType ?? body.event_type;
+  const rawComment = body.comment;
+  if (
+    typeof rawName !== 'string' ||
+    typeof rawEventType !== 'string' ||
+    typeof rawComment !== 'string' ||
+    typeof body.city !== 'string'
+  ) {
+    return fail('بيانات التقييم غير مكتملة.');
+  }
+  const customerName = rawName.replace(/\s+/g, ' ').trim();
+  const eventType = rawEventType.replace(/\s+/g, ' ').trim();
+  const comment = rawComment.replace(/\r\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
+  const city = body.city.trim();
+
+  const rawRating = body.rating;
+  const rating =
+    typeof rawRating === 'number'
+      ? rawRating
+      : typeof rawRating === 'string' && /^\d+$/.test(rawRating.trim())
+        ? Number(rawRating.trim())
+        : NaN;
+
+  if (
+    customerName.length < 2 ||
+    customerName.length > 80 ||
+    !/\p{L}/u.test(customerName) ||
+    /[<>\u0000-\u001F\u007F]/.test(customerName)
+  ) {
+    return fail('يرجى إدخال اسم صحيح.');
+  }
+  if (city !== 'makkah' && city !== 'jeddah') {
+    return fail('المدينة يجب أن تكون مكة أو جدة.');
+  }
+  if (
+    eventType.length < 2 ||
+    eventType.length > 60 ||
+    /[<>\u0000-\u001F\u007F]/.test(eventType)
+  ) {
+    return fail('يرجى إدخال نوع مناسبة صحيح.');
+  }
+  if (!Number.isInteger(rating) || rating < 1 || rating > 5) {
+    return fail('التقييم يجب أن يكون رقماً صحيحاً من 1 إلى 5.');
+  }
+  if (
+    comment.length < 3 ||
+    comment.length > 1000 ||
+    /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/.test(comment)
+  ) {
+    return fail('يرجى كتابة تعليق بين 3 و1000 حرف.');
+  }
+  if (/(https?:\/\/|www\.)/i.test(`${customerName} ${eventType} ${comment}`)) {
+    return fail('لا يُسمح بإضافة روابط في التقييم.');
+  }
+  return { ok: true, value: { customerName, city, eventType, rating, comment } };
+}
+
+/** Start of the Asia/Riyadh calendar day (UTC+3, no DST), `daysAgo` back. */
+export function startOfRiyadhDay(now: Date, daysAgo = 0): Date {
+  const shifted = new Date(now.getTime() + 3 * 60 * 60 * 1000);
+  const startUtcMs =
+    Date.UTC(
+      shifted.getUTCFullYear(),
+      shifted.getUTCMonth(),
+      shifted.getUTCDate() - daysAgo
+    ) -
+    3 * 60 * 60 * 1000;
+  return new Date(startUtcMs);
+}
+
+export function aggregateTopPages(
+  rows: Array<{ path?: unknown }>,
+  limit = 10
+): Array<{ path: string; views: number }> {
+  const counts = new Map<string, number>();
+  for (const row of rows) {
+    if (typeof row.path !== 'string' || !row.path) continue;
+    counts.set(row.path, (counts.get(row.path) || 0) + 1);
+  }
+  return [...counts.entries()]
+    .map(([path, views]) => ({ path, views }))
+    .sort((a, b) => b.views - a.views || a.path.localeCompare(b.path))
+    .slice(0, Math.max(1, limit));
+}
+
 export function createApiApp(options: ApiAppOptions = {}) {
   const app = new Hono();
   const { smtpAdapter, defaultPort = 3000 } = options;
@@ -662,6 +1077,179 @@ export function createApiApp(options: ApiAppOptions = {}) {
       supabaseUrl,
       supabaseAnonKey,
     });
+  });
+
+  // Dynamic sitemap: static pages + active/visible catalog. Falls back to
+  // the static list (shorter cache) when the database is unavailable.
+  app.get('/sitemap.xml', async (c) => {
+    const env = getEnv(c);
+    const { items, fromDb } = await fetchCatalogFeedItems(env);
+    const xml = buildSitemapXml([
+      ...STATIC_SITEMAP_PATHS.map((path) => ({ path })),
+      ...items.map((item) => ({ path: item.path, updatedAt: item.updatedAt })),
+    ]);
+    return c.body(xml, 200, {
+      'Content-Type': 'application/xml; charset=utf-8',
+      'Cache-Control': `public, max-age=${fromDb ? 3600 : 300}`,
+      'X-Content-Type-Options': 'nosniff',
+    });
+  });
+
+  // Simplified RSS / Google Merchant style feed of services and packages.
+  app.get('/feed.xml', async (c) => {
+    const env = getEnv(c);
+    const { items, fromDb } = await fetchCatalogFeedItems(env);
+    return c.body(buildFeedXml(items), 200, {
+      'Content-Type': 'application/rss+xml; charset=utf-8',
+      'Cache-Control': `public, max-age=${fromDb ? 3600 : 300}`,
+      'X-Content-Type-Options': 'nosniff',
+    });
+  });
+
+  // Privacy-preserving page view: internal path + referrer host only.
+  // No IP, user agent, user id, or query string is ever stored.
+  app.post('/api/analytics/pageview', async (c) => {
+    try {
+      const body = await readJsonBody(c, 16_384);
+      const path = normalizePageViewPath(body.path);
+      if (!path) {
+        return c.json({ error: 'مسار الصفحة غير صالح.' }, 400);
+      }
+      // Private/auth areas are silently not tracked.
+      if (!isTrackablePageViewPath(path)) {
+        return c.body(null, 204);
+      }
+      const env = getEnv(c);
+      const admin = getSupabaseAdmin(env);
+      const limited = await enforceRateLimit(
+        c,
+        admin,
+        'analytics_pageview_ip',
+        getClientIp(c),
+        300
+      );
+      if (limited) return limited;
+      if (!admin) {
+        return c.json({ error: 'إعدادات الخادم غير مكتملة.' }, 503);
+      }
+      const { error } = await admin.from('page_views').insert({
+        path,
+        referrer_host: extractReferrerHost(body.referrer ?? body.referrerHost),
+      });
+      if (error) {
+        return c.json({ error: 'تعذر تسجيل المشاهدة حالياً.' }, 503);
+      }
+      return c.body(null, 204);
+    } catch (err) {
+      return c.json(
+        { error: safePublicError(err, 'تعذر تسجيل المشاهدة حالياً.') },
+        400
+      );
+    }
+  });
+
+  // Admin analytics summary (staff and above), Asia/Riyadh calendar days.
+  app.get('/api/admin/analytics', async (c) => {
+    try {
+      const env = getEnv(c);
+      const auth = await authenticateRequest(c, env);
+      if (!auth || !(await verifyAdminCaller(env, auth.user, 'staff'))) {
+        return c.json({ error: 'صلاحية الإدارة مطلوبة.' }, 403);
+      }
+      const admin = getSupabaseAdmin(env);
+      if (!admin) {
+        return c.json({ error: 'إعدادات Supabase غير مكتملة.' }, 503);
+      }
+      const now = new Date();
+      const todayStart = startOfRiyadhDay(now);
+      const weekStart = startOfRiyadhDay(now, 6);
+      const TOP_PAGES_ROW_CAP = 20_000;
+      const [todayRes, weekRes, rowsRes] = await Promise.all([
+        admin
+          .from('page_views')
+          .select('*', { count: 'exact', head: true })
+          .gte('created_at', todayStart.toISOString()),
+        admin
+          .from('page_views')
+          .select('*', { count: 'exact', head: true })
+          .gte('created_at', weekStart.toISOString()),
+        admin
+          .from('page_views')
+          .select('path')
+          .gte('created_at', weekStart.toISOString())
+          .order('created_at', { ascending: false })
+          .limit(TOP_PAGES_ROW_CAP),
+      ]);
+      if (todayRes.error || weekRes.error || rowsRes.error) {
+        return c.json({ error: 'تعذر تحميل إحصائيات الزيارات حالياً.' }, 503);
+      }
+      const rows = rowsRes.data || [];
+      return c.json({
+        viewsToday: todayRes.count ?? 0,
+        viewsLast7Days: weekRes.count ?? 0,
+        topPages: aggregateTopPages(rows, 10),
+        topPagesTruncated: rows.length >= TOP_PAGES_ROW_CAP,
+        timezone: 'Asia/Riyadh',
+        generatedAt: now.toISOString(),
+      });
+    } catch (err) {
+      return c.json(
+        { error: safePublicError(err, 'تعذر تحميل إحصائيات الزيارات') },
+        500
+      );
+    }
+  });
+
+  // Public review submission. Always stored unapproved for moderation;
+  // there is no public insert policy on reviews, only this server path.
+  app.post('/api/reviews', async (c) => {
+    try {
+      const body = await readJsonBody(c, 16_384);
+      const validated = validateReviewInput(body);
+      if (validated.ok === false) {
+        return c.json({ error: validated.error }, 400);
+      }
+      const env = getEnv(c);
+      const admin = getSupabaseAdmin(env);
+      const limited = await enforceRateLimit(
+        c,
+        admin,
+        'reviews_submit_ip',
+        getClientIp(c),
+        5
+      );
+      if (limited) return limited;
+      if (!admin) {
+        return c.json({ error: 'إعدادات الخادم غير مكتملة.' }, 503);
+      }
+      const reviewId = `rev_${randomHex(16)}`;
+      const { error } = await admin.from('reviews').insert({
+        id: reviewId,
+        customer_name: validated.value.customerName,
+        city: validated.value.city,
+        event_type: validated.value.eventType,
+        rating: validated.value.rating,
+        comment: validated.value.comment,
+        is_approved: false,
+      });
+      if (error) {
+        return c.json({ error: 'تعذر إرسال التقييم حالياً. حاول لاحقاً.' }, 503);
+      }
+      return c.json(
+        {
+          ok: true,
+          id: reviewId,
+          isApproved: false,
+          message: 'شكراً لك، سيظهر تقييمك بعد مراجعته.',
+        },
+        201
+      );
+    } catch (err) {
+      return c.json(
+        { error: safePublicError(err, 'تعذر إرسال التقييم حالياً.') },
+        400
+      );
+    }
   });
 
   // Server-backed receipt upload to private Supabase Storage bucket

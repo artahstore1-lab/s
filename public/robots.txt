@@ -3,4 +3,6 @@ Allow: /
 Disallow: /admin
 Disallow: /account
 Disallow: /checkout
-Sitemap: /sitemap.xml
+Sitemap: https://artah.store/sitemap.xml
+# Product/service feed (RSS / Google Merchant style):
+# https://artah.store/feed.xml
