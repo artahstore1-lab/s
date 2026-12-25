@@ -3,7 +3,9 @@
   "name": "s",
   "main": "worker.ts",
   "compatibility_date": "2025-05-05",
-  "compatibility_flags": ["nodejs_compat"],
+  "compatibility_flags": [
+    "nodejs_compat"
+  ],
   "assets": {
     "directory": "./dist",
     "binding": "ASSETS",
@@ -17,6 +19,7 @@
     "EMAIL_PROVIDER": "resend",
     "RESEND_FROM_NAME": "متجر ارتاح ERTAH",
     "ADMIN_NOTIFICATION_EMAIL": "artah.store1@gmail.com",
-    "SUPABASE_EDGE_EMAIL_ENABLED": "false"
+    "SUPABASE_EDGE_EMAIL_ENABLED": "false",
+    "RESEND_FROM_EMAIL": "onboarding@resend.dev"
   }
 }
