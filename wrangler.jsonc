@@ -20,6 +20,6 @@
     "RESEND_FROM_NAME": "متجر ارتاح ERTAH",
     "ADMIN_NOTIFICATION_EMAIL": "artah.store1@gmail.com",
     "SUPABASE_EDGE_EMAIL_ENABLED": "false",
-    "RESEND_FROM_EMAIL": "onboarding@resend.dev"
+    "RESEND_FROM_EMAIL": "no-reply@artah.store"
   }
 }
