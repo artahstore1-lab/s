@@ -129,7 +129,7 @@ export const PolicyPage: React.FC<{ type: 'privacy' | 'terms' | 'cancellation' }
     type === 'privacy'
       ? settings.privacyPolicy
       : type === 'terms'
-        ? settings.termsOfUse
+        ? [settings.bookingPolicy, settings.termsOfUse].filter(Boolean).join('\n\n')
         : settings.cancellationPolicy;
 
   return (
